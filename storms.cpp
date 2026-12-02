@@ -15,6 +15,8 @@
 //    atmosphere (Gastown, sulfur pits) where storms cannot start.
 //  - A small scheduler counts the gap from the real end of a storm, in game
 //    time, under clear sky only.
+//  - "No storms" uses the game's own switch, sandstorm.disable / .enable,
+//    which also holds back the game's natural storm cycle.
 
 #include <windows.h>
 #include <cstdio>
@@ -25,8 +27,8 @@
 #include "MinHook.h"
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
-#define WS_DEV 0
-#define WS_VERSION "0.9.2-beta3"
+#define WS_DEV 1
+#define WS_VERSION "0.9.3-test1"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -507,6 +509,8 @@ static WeatherReading g_weather = { false, -1, 0, 0.0f };
 static WeatherKind g_weatherKind = WEATHER_UNKNOWN;
 static float g_weatherClock = 0.0f, g_gameTime = 0.0f, g_stormStartedAt = -1.0f;
 static float g_worldReadyAt = -1.0f;   // game time when the weather manager first answered
+static float g_weatherAcquiredAt = -1.0f;   // ...and when it last started answering again
+static int g_worldLoads = 0;           // worlds seen: weather signal acquired, or a new storm graph (see WatchEncounterGraph)
 
 static const char* WeatherName(int id) {
     switch (id) {
@@ -532,6 +536,20 @@ static bool ReadWeather(void* mgr, WeatherReading* out) {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+
+#if WS_DEV
+static void LogStormState(void* mgr, int index) {
+    char text[900]; text[0] = 0;
+    __try {
+        const uint8_t* st = (const uint8_t*)mgr + STORM_STATE_BASE + index * STORM_STATE_STRIDE;
+        for (int k = 0; k < STORM_STATE_STRIDE; k += 4) {
+            size_t l = strlen(text);
+            snprintf(text + l, sizeof(text) - l, "%s%02X:%08X(%g)", k ? " " : "", k, *(const uint32_t*)(st + k), *(const float*)(st + k));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { strcat_s(text, " (unreadable)"); }
+    LogLine("storm state slot %d at %.0f s: %s", index, g_stormStartedAt >= 0.0f ? g_gameTime - g_stormStartedAt : -1.0f, text);
+}
+#endif
 
 static void* FindWeatherManager() {
     if (g_timeOfDayMgr) return g_timeOfDayMgr;
@@ -572,20 +590,33 @@ static void WeatherTick(float dt) {
             kind == WEATHER_CLEAR ? "clear sky" : WeatherName(r.weatherId));
         if (kind == WEATHER_STORM) g_stormStartedAt = g_gameTime;
         if (g_worldReadyAt < 0.0f) g_worldReadyAt = g_gameTime;
+        g_weatherAcquiredAt = g_gameTime;
+        g_worldLoads++;
     } else if (kind != g_weatherKind || r.index != g_weather.index) {
         OnWeatherChanged(g_weather, g_weatherKind, r, kind);
     }
     g_weather = r; g_weatherKind = kind;
+#if WS_DEV
+    // research for a storm that never ends: how the active storm's state
+    // (SSandstormState, 0x48 bytes) moves over its lifetime
+    static float lastStateLog = -100.0f;
+    if (kind == WEATHER_STORM && g_gameTime - lastStateLog >= 15.0f) {
+        lastStateLog = g_gameTime;
+        LogStormState(mgr, r.index);
+    } else if (kind != WEATHER_STORM) lastStateLog = -100.0f;
+#endif
 }
 
 // --------------------------------------------------------------- scheduler --
-enum StormPreset { STORM_OFF = 0, STORM_FREQUENT, STORM_UNCOMMON, STORM_RANDOM, STORM_PRESET_COUNT };
-struct StormPresetInfo { const char* name; float minSeconds; float maxSeconds; const char* key; const char* detail; };
+enum StormPreset { STORM_VANILLA = 0, STORM_NONE, STORM_FREQUENT, STORM_UNCOMMON, STORM_RANDOM, STORM_PERMANENT, STORM_PRESET_COUNT };
+struct StormPresetInfo { const char* name; bool modStorms; float minSeconds; float maxSeconds; const char* key; const char* label; const char* detail; };
 static const StormPresetInfo g_presets[STORM_PRESET_COUNT] = {
-    { "Off (vanilla storms only)",                        0.0f,    0.0f, "Off",      "Vanilla: the game's own storms only" },
-    { "Frequent (4-9 min of clear sky between storms)", 240.0f,  540.0f, "Frequent", "4-9 minutes of clear sky between storms" },
-    { "Uncommon (10-30 min of clear sky between storms)", 600.0f, 1800.0f, "Uncommon", "10-30 minutes of clear sky between storms" },
-    { "Random (0-60 min, can be back to back)",           0.0f, 3600.0f, "Random",   "0-60 minutes, storms can come back to back" },
+    { "Vanilla (the game's own storms only)",             false,   0.0f,    0.0f, "Vanilla",   "Vanilla",   "The game's own storms only, every 2-2.5 hours" },
+    { "No storms (the game's own switched off too)",      false,   0.0f,    0.0f, "NoStorms",  "No storms", "No storms at all, the game's own included" },
+    { "Frequent (4-9 min of clear sky between storms)",   true,  240.0f,  540.0f, "Frequent",  "Frequent",  "4-9 minutes of clear sky between storms" },
+    { "Uncommon (10-30 min of clear sky between storms)", true,  600.0f, 1800.0f, "Uncommon",  "Uncommon",  "10-30 minutes of clear sky between storms" },
+    { "Random (0-60 min, can be back to back)",           true,    0.0f, 3600.0f, "Random",    "Random",    "0-60 minutes, storms can come back to back" },
+    { "Permanent (the next storm as soon as one ends)",   true,    0.0f,    0.0f, "Permanent", "Permanent", "The next storm forms as soon as one ends" },
 };
 // Used only without a weather signal: a storm's full measured length.
 static const float STORM_MEASURED_TOTAL_S = 370.0f;
@@ -595,7 +626,7 @@ static const float STORM_MEASURED_TOTAL_S = 370.0f;
 static const float STORM_ARRIVAL_TIMEOUT_S = 120.0f;
 
 enum SchedState { SCHED_GAP = 0, SCHED_AWAITING_ARRIVAL, SCHED_IN_STORM };
-static int g_preset = STORM_OFF;
+static int g_preset = STORM_VANILLA;
 static SchedState g_sched = SCHED_GAP;
 static float g_nextDelay = 0.0f, g_awaitingFor = 0.0f;
 static int g_triggers = 0, g_arrived = 0, g_missed = 0;
@@ -620,7 +651,7 @@ static void StartGap(const char* why) {
 }
 
 static void SchedulerTick(float dt) {
-    if (g_preset == STORM_OFF) return;
+    if (!g_presets[g_preset].modStorms) return;
     bool haveSignal = g_weather.ok;
     bool storm = haveSignal && g_weatherKind == WEATHER_STORM;
     bool local = haveSignal && g_weatherKind == WEATHER_LOCAL;
@@ -685,6 +716,69 @@ static void SchedulerTick(float dt) {
     }
 }
 
+// ------------------------------------------------------------ game switch --
+// The game's own storm switch, in graphs/open_world/encounter_system.gsrc
+// (gsr.encounter_system in global/global.blo): the event sandstorm.disable
+// adds 1 to a counter, clears the global "storms enabled" flag (which keeps
+// the natural storm timer paused) and stops and unloads any storm that is on;
+// sandstorm.enable takes 1 off and sets the flag again once the counter is
+// back to 0 (at 0 it just sets the flag). Missions use the same pair, so the
+// mod keeps exactly one disable of its own outstanding while No storms is
+// chosen. A new world (save loaded) may come with the graph started over and
+// the counter at 0, or with the old graph and the mod's disable still
+// counted; enable, then disable a second later, is net +1 either way.
+static const uint64_t ENCOUNTER_SYSTEM_OBJECT_ID = 4252045013ull;
+static bool g_modDisabled = false;        // a sandstorm.disable of ours is outstanding
+static int g_switchWorld = 0;            // the world the switch was last applied in
+static float g_disableAt = -1.0f;         // game time of the second half of the re-apply pair
+static void* g_encounterGraph = nullptr;
+
+static void SendGameEvent(const char* msg, const char* why) {
+    if (!SendEventMsg) return;
+    SendEventMsg(msg);
+    LogLine("sent %s (%s)", msg, why);
+}
+
+// A different graph object (or the same one back after it was gone) also
+// counts as a new world: the weather signal may never drop on a reload.
+static void WatchEncounterGraph() {
+    static bool seen = false;
+    void* graph = FindGameObjectByIdAndRelease(ENCOUNTER_SYSTEM_OBJECT_ID);
+    if (graph == g_encounterGraph) return;
+    void* processor = nullptr;
+    __try { if (graph) processor = *(void**)((uintptr_t)graph + 0xF0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    LogLine("encounter system graph object %p (processor %p, was %p)", graph, processor, g_encounterGraph);
+    if (graph && seen) g_worldLoads++;
+    if (graph) seen = true;
+    g_encounterGraph = graph;
+}
+
+// Once a second, with the world loaded.
+static void GameSwitchTick() {
+    if (!g_weather.ok || g_gameTime - g_weatherAcquiredAt < 5.0f) return;
+    WatchEncounterGraph();
+    bool want = g_preset == STORM_NONE;
+    if (g_disableAt >= 0.0f) {
+        if (g_gameTime < g_disableAt) return;
+        g_disableAt = -1.0f;
+        if (want) { SendGameEvent("sandstorm.disable", "No storms, re-applied in this world"); g_modDisabled = true; }
+        return;
+    }
+    if (want && !g_modDisabled) {
+        SendGameEvent("sandstorm.disable", "No storms chosen");
+        g_modDisabled = true;
+        g_switchWorld = g_worldLoads;
+    } else if (want && g_switchWorld != g_worldLoads) {
+        SendGameEvent("sandstorm.enable", "new world: first half of the No storms re-apply");
+        g_modDisabled = false;
+        g_switchWorld = g_worldLoads;
+        g_disableAt = g_gameTime + 1.0f;
+    } else if (!want && g_modDisabled) {
+        SendGameEvent("sandstorm.enable", "No storms left");
+        g_modDisabled = false;
+    }
+}
+
 // ------------------------------------------------------------- settings --
 // WastelandStorms.ini, next to the .asi. Written whenever the preset changes.
 void Notice_Init();
@@ -699,9 +793,10 @@ static void SaveSettings() {
 
 static void LoadSettings() {
     char buf[64];
-    GetPrivateProfileStringA("WastelandStorms", "Preset", "Off", buf, sizeof(buf), g_iniPath);
+    GetPrivateProfileStringA("WastelandStorms", "Preset", "Vanilla", buf, sizeof(buf), g_iniPath);
     for (int i = 0; i < STORM_PRESET_COUNT; i++)
         if (_stricmp(buf, g_presets[i].key) == 0) g_preset = i;
+    if (_stricmp(buf, "Off") == 0) g_preset = STORM_VANILLA;      // the name up to 0.9.2
     GetPrivateProfileStringA("WastelandStorms", "Hotkey", "0x74", buf, sizeof(buf), g_iniPath);
     int key = (int)strtol(buf, nullptr, 0);
     if (key > 0 && key < 256) g_hotkey = key;
@@ -713,7 +808,7 @@ static void LoadSettings() {
             fprintf(f,
                 "; Wasteland Storms settings. The preset is also changed in game with the hotkey.\n"
                 "[WastelandStorms]\n"
-                "; Off, Frequent, Uncommon or Random\n"
+                "; Vanilla, NoStorms, Frequent, Uncommon, Random or Permanent\n"
                 "Preset=%s\n"
                 "; Key that cycles the presets, as a Windows virtual-key code (0x74 = F5, 0x75 = F6, ...)\n"
                 "Hotkey=0x%02X\n"
@@ -738,7 +833,7 @@ static void ShowNotice(const char* title, const char* detail, float seconds) {
 
 static void ShowPresetNotice(int ms) {
     char title[96];
-    snprintf(title, sizeof(title), "Wasteland Storms: %s", g_presets[g_preset].key);
+    snprintf(title, sizeof(title), "Wasteland Storms: %s", g_presets[g_preset].label);
     ShowNotice(title, g_presets[g_preset].detail, ms / 1000.0f);
 }
 
@@ -746,7 +841,7 @@ static void CyclePreset() {
     g_preset = (g_preset + 1) % STORM_PRESET_COUNT;
     SaveSettings();
     ShowPresetNotice(4000);
-    if (g_preset == STORM_OFF) { LogLine("preset: %s", g_presets[g_preset].name); return; }
+    if (!g_presets[g_preset].modStorms) { LogLine("preset: %s", g_presets[g_preset].name); return; }
     char why[160];
     snprintf(why, sizeof(why), "preset: %s", g_presets[g_preset].name);
     if (g_weather.ok && g_weatherKind == WEATHER_STORM) {
@@ -777,11 +872,14 @@ static void UpdateController_hook(void* thiz, float dt) {
     if (!g_firstTickDone) {
         g_firstTickDone = true;
         Notice_Init();
-        if (g_preset != STORM_OFF) StartGap("loaded with the saved preset");
+        if (g_presets[g_preset].modStorms) StartGap("loaded with the saved preset");
     }
 
     WeatherTick(dt);
     SchedulerTick(dt);
+    static float switchClock = 0.0f;
+    switchClock += dt;
+    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); }
 
     // Startup notice. CPlayer::UpdateController already ticks in the menus
     // (seen live: 7 s after launch) but the weather manager only answers once
@@ -799,7 +897,7 @@ static void UpdateController_hook(void* thiz, float dt) {
             UINT scan = MapVirtualKeyA(g_hotkey, MAPVK_VK_TO_VSC);
             if (scan) GetKeyNameTextA((LONG)(scan << 16), keyName, sizeof(keyName));
             char title[96], detail[96];
-            snprintf(title, sizeof(title), "Wasteland Storms: %s", g_presets[g_preset].key);
+            snprintf(title, sizeof(title), "Wasteland Storms: %s", g_presets[g_preset].label);
             snprintf(detail, sizeof(detail), "Press %s to change how often storms come", keyName);
             ShowNotice(title, detail, 5.0f);
             LogLine("startup notice shown");
@@ -820,9 +918,9 @@ static void UpdateController_hook(void* thiz, float dt) {
     // F12: log where Max stands (tag + weather), for testing the startup rule
     bool f12 = focus && (GetAsyncKeyState(VK_F12) & 0x8000) != 0;
     if (f12 && !g_f12Down) {
-        LogLine("F12 probe: weather %s | no_storm (subscribed) %.2f after %d callbacks | local layers %d",
+        LogLine("F12 probe: weather %s | no_storm (subscribed) %.2f after %d callbacks | local layers %d | world %d, game switch %s",
             g_weatherKind == WEATHER_CLEAR ? "clear" : g_weatherKind == WEATHER_STORM ? "storm" : g_weatherKind == WEATHER_LOCAL ? "local atmosphere" : "unknown",
-            g_noStormWeight, g_tagCallbacks, LocalLayerCount());
+            g_noStormWeight, g_tagCallbacks, LocalLayerCount(), g_worldLoads, g_modDisabled ? "disabled by the mod" : "not touched");
     }
     g_f12Down = f12;
 #endif
