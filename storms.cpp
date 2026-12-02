@@ -28,7 +28,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.3-test2"
+#define WS_VERSION "0.9.3-test3"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -588,7 +588,9 @@ static void OnWeatherChanged(const WeatherReading& prev, WeatherKind prevKind, c
         ProbeStormTimers();
 #endif
     } else if (prevKind == WEATHER_STORM && kind != WEATHER_STORM) {
-        LogLine("storm ended: %s after %.0f s", WeatherName(prev.weatherId), g_stormStartedAt >= 0.0f ? g_gameTime - g_stormStartedAt : -1.0f);
+        LogLine("storm ended: %s after %.0f s (no_storm %.2f, local layers %d, weather now %s)", WeatherName(prev.weatherId),
+            g_stormStartedAt >= 0.0f ? g_gameTime - g_stormStartedAt : -1.0f, g_noStormWeight, LocalLayerCount(),
+            kind == WEATHER_CLEAR ? "clear" : WeatherName(now.weatherId));
         g_stormStartedAt = -1.0f;
     }
     if (kind == WEATHER_LOCAL && prevKind != WEATHER_LOCAL)
@@ -717,6 +719,10 @@ static void SchedulerTick(float dt) {
     bool local = haveSignal && g_weatherKind == WEATHER_LOCAL;
 
     if (!haveSignal) {
+        // Timed mode is for a build whose weather manager is never found; the
+        // main menu and the first load also have no signal, so wait 10 minutes
+        // of it before falling back (0.9.3-test2 raised a storm in the menu).
+        if (g_worldReadyAt < 0.0f && g_gameTime < 600.0f) return;
         g_nextDelay -= dt;
         if (g_nextDelay > 0.0f) return;
         TriggerStorm("timed mode, no weather signal");
@@ -772,19 +778,7 @@ static void SchedulerTick(float dt) {
         return;
 
     case SCHED_IN_STORM:
-        if (!storm) { StartGap("storm over"); return; }
-        // Permanent: each storm location (a00_sandstorm / a00_thunderstorm)
-        // ends itself with the CTimeTrigger "sandstorm active time", 300 s
-        // started by sandstorm.enter, which then sends sandstorm.stop. Sending
-        // sandstorm.enter again before it runs out is meant to restart it.
-        if (g_preset == STORM_PERMANENT) {
-            g_enterRefresh += dt;
-            if (g_enterRefresh >= STORM_ENTER_REFRESH_S) {
-                g_enterRefresh = 0.0f;
-                SendEventMsg("sandstorm.enter");
-                LogLine("Permanent: sent sandstorm.enter %.0f s into the storm", g_gameTime - g_stormStartedAt);
-            }
-        }
+        if (!storm) StartGap("storm over");
         return;
     }
 }
@@ -852,6 +846,132 @@ static void GameSwitchTick() {
     }
 }
 
+// ---------------------------------------------------------- endless storm --
+// Each storm location ends itself with the CTimeTrigger "sandstorm active
+// time" (objectid 753151415 in a00_sandstorm.blo, 2485738685 in
+// a00_thunderstorm.blo): one 300 s timer started by sandstorm.enter that
+// sends sandstorm.stop when it runs out. CTimeTrigger::UpdatePostSim counts
+// down the first float of each 0x20-byte STimer in the vector at +0x120/+0x128
+// (bit 0 of +0x140 = running). With Permanent on, the mod tops that countdown
+// back up, so the storm never gets its stop. When the timer can't be read
+// that way, sandstorm.enter every 200 s restarts it instead (0.9.3-test2,
+// confirmed on Steam; it also brings a gust of debris each time).
+static const uint64_t STORM_TIMER_IDS[2] = { 753151415ull, 2485738685ull };
+static const float STORM_ACTIVE_TIME_S = 300.0f;
+static int g_timerHolds = 0;
+
+// The running storm timer's countdown, or null.
+static float* RunningStormCountdown(uint64_t id) {
+    void* obj = FindGameObjectByIdAndRelease(id);
+    if (!obj) return nullptr;
+    __try {
+        uint8_t* p = (uint8_t*)obj;
+        uint8_t* begin = *(uint8_t**)(p + 0x120);
+        uint8_t* end = *(uint8_t**)(p + 0x128);
+        if (!begin || end - begin != 0x20 || !(p[0x140] & 1)) return nullptr;
+        float left = *(float*)begin;
+        return left > 0.0f && left <= STORM_ACTIVE_TIME_S ? (float*)begin : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// Once a second.
+static void EndlessStormTick() {
+    if (g_preset != STORM_PERMANENT || !g_weather.ok || g_weatherKind != WEATHER_STORM) return;
+    for (int i = 0; i < 2; i++) {
+        float* left = RunningStormCountdown(STORM_TIMER_IDS[i]);
+        if (!left) continue;
+        g_enterRefresh = 0.0f;
+        float was = *left;
+        if (was >= STORM_ACTIVE_TIME_S - 30.0f) return;
+        __try { *left = STORM_ACTIVE_TIME_S; } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+        if (++g_timerHolds <= 3 || g_timerHolds % 20 == 0)
+            LogLine("Permanent: storm timer %llu topped up from %.0f s to %.0f s left (%d times so far)", STORM_TIMER_IDS[i], was, STORM_ACTIVE_TIME_S, g_timerHolds);
+        return;
+    }
+    g_enterRefresh += 1.0f;
+    if (g_enterRefresh < STORM_ENTER_REFRESH_S) return;
+    g_enterRefresh = 0.0f;
+    SendGameEvent("sandstorm.enter", "Permanent, storm timer not readable");
+}
+
+// ------------------------------------------------------------ dust devils --
+// The three CStormDebrisSpawner of global/environment_presets.blo. Offsets
+// from CStormDebrisSpawner::SetProperties / UpdatePostSim / HandleEvent
+// (GOG), relative to the object the world lookup returns, and checked on
+// every new object against plausible values before anything is written:
+//   +0x178 enabled (Enable(bool), vtable +0x130; enable/disable events)
+//   +0x179 started (start/stop events; nothing spawns while 0)
+//   +0x1E4 min_wind_velocity, +0x1E8 max_objects, +0x248 spawn_probability
+// Off = probability 0 and a wind no storm reaches; those spawned already fade
+// out by themselves. sandstorm.disable (No storms) also disables the Large
+// and Huge spawners and sandstorm.stop stops all three; with dust devils on,
+// the mod switches them back on while its own disable is out.
+struct DustDevilSpawner { const char* name; uint64_t id; void* obj; bool valid; float prob; float wind; int maxObjects; };
+static DustDevilSpawner g_devils[3] = {
+    { "DustDevilsSpawner",      1688681538ull, nullptr, false, 0.0f, 0.0f, 0 },
+    { "DustDevilsSpawnerLarge", 1045054667ull, nullptr, false, 0.0f, 0.0f, 0 },
+    { "DustDevilsSpawnerHuge",  3236420454ull, nullptr, false, 0.0f, 0.0f, 0 },
+};
+static const int DD_ENABLED = 0x178, DD_STARTED = 0x179, DD_WIND = 0x1E4, DD_MAX = 0x1E8, DD_PROB = 0x248, DD_ENABLE_VSLOT = 0x130;
+static const float DD_OFF_WIND = 1.0e9f;
+static bool g_dustDevils = true;
+
+static bool ReadDustDevil(uint8_t* p, float* prob, float* wind, int* maxObjects, uint8_t* enabled, uint8_t* started) {
+    __try {
+        *prob = *(float*)(p + DD_PROB); *wind = *(float*)(p + DD_WIND); *maxObjects = *(int*)(p + DD_MAX);
+        *enabled = p[DD_ENABLED]; *started = p[DD_STARTED];
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static void WriteDustDevil(uint8_t* p, float prob, float wind) {
+    __try { *(float*)(p + DD_PROB) = prob; *(float*)(p + DD_WIND) = wind; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// CStormDebrisSpawner::Enable(true) through the vtable, only if the function
+// there is the one expected: test dl,dl / je / cmp byte [rcx+0x178],0.
+static bool EnableSpawner(uint8_t* p) {
+    typedef void (*EnableFn)(void* self, bool on);
+    __try {
+        const uint8_t* fn = *(const uint8_t**)(*(uint8_t**)p + DD_ENABLE_VSLOT);
+        if (!(fn[0] == 0x84 && fn[1] == 0xD2 && fn[4] == 0x80 && fn[5] == 0xB9 && *(const uint32_t*)(fn + 6) == (uint32_t)DD_ENABLED)) return false;
+        ((EnableFn)fn)(p, true);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// Once a second, with the world loaded.
+static void DustDevilTick() {
+    if (!g_weather.ok) return;
+    for (DustDevilSpawner& d : g_devils) {
+        uint8_t* p = (uint8_t*)FindGameObjectByIdAndRelease(d.id);
+        if (!p) continue;
+        float prob, wind; int maxObjects; uint8_t enabled, started;
+        if (!ReadDustDevil(p, &prob, &wind, &maxObjects, &enabled, &started)) continue;
+        bool ours = prob == 0.0f && wind == DD_OFF_WIND;
+        if (p != d.obj) {
+            d.obj = p;
+            bool plausible = prob > 0.0f && prob <= 1.0f && wind > 0.0f && wind < 50.0f && maxObjects >= 1 && maxObjects <= 64 && enabled <= 1 && started <= 1;
+            if (plausible) { d.prob = prob; d.wind = wind; d.maxObjects = maxObjects; d.valid = true; }
+            else d.valid = d.valid && ours;      // same spawner found again, still switched off by us
+            LogLine("dust devils: %s at %p: probability %g, min wind %g, max %d, enabled %d, started %d -> %s", d.name, p, prob, wind, maxObjects,
+                enabled, started, d.valid ? "OK" : "unexpected values, left alone");
+        }
+        if (!d.valid) continue;
+        if (!g_dustDevils) {
+            if (!ours) { WriteDustDevil(p, 0.0f, DD_OFF_WIND); LogLine("dust devils: %s switched off", d.name); }
+            continue;
+        }
+        if (ours) { WriteDustDevil(p, d.prob, d.wind); LogLine("dust devils: %s back on (probability %g, min wind %g)", d.name, d.prob, d.wind); }
+        if (!g_modDisabled) continue;
+        if (!enabled) LogLine("dust devils: %s re-enabled after No storms: %s", d.name, EnableSpawner(p) ? "done" : "Enable() not as expected, skipped");
+        if (!started) {
+            __try { p[DD_STARTED] = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            LogLine("dust devils: %s started again after No storms", d.name);
+        }
+    }
+}
+
 // ------------------------------------------------------------- settings --
 // WastelandStorms.ini, next to the .asi. Written whenever the preset changes.
 void Notice_Init();
@@ -859,11 +979,13 @@ void Notice_Show(const char* title, const char* detail, int milliseconds);
 
 static int g_hotkey = VK_F5;
 static int g_typeHotkey = VK_F6;
+static int g_devilHotkey = VK_F7;
 static bool g_startupNotice = true;
 
 static void SaveSettings() {
     WritePrivateProfileStringA("WastelandStorms", "Preset", g_presets[g_preset].key, g_iniPath);
     WritePrivateProfileStringA("WastelandStorms", "StormType", g_types[g_stormType].key, g_iniPath);
+    WritePrivateProfileStringA("WastelandStorms", "DustDevils", g_dustDevils ? "On" : "Off", g_iniPath);
 }
 
 static int ReadKey(const char* name, const char* def) {
@@ -884,6 +1006,9 @@ static void LoadSettings() {
         if (_stricmp(buf, g_types[i].key) == 0) g_stormType = i;
     g_hotkey = ReadKey("Hotkey", "0x74");
     g_typeHotkey = ReadKey("StormTypeHotkey", "0x75");
+    g_devilHotkey = ReadKey("DustDevilsHotkey", "0x76");
+    GetPrivateProfileStringA("WastelandStorms", "DustDevils", "On", buf, sizeof(buf), g_iniPath);
+    g_dustDevils = _stricmp(buf, "Off") != 0;
     g_startupNotice = GetPrivateProfileIntA("WastelandStorms", "StartupNotice", 1, g_iniPath) != 0;
     // write a complete, commented file the first time
     if (GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) {
@@ -896,17 +1021,22 @@ static void LoadSettings() {
                 "Preset=%s\n"
                 "; Any (the game picks), Sand or Thunder: the type of the storms the mod raises\n"
                 "StormType=%s\n"
+                "; On or Off: the small whirlwinds that roam the desert in strong wind\n"
+                "DustDevils=%s\n"
                 "; Key that cycles the presets, as a Windows virtual-key code (0x74 = F5, 0x75 = F6, ...)\n"
                 "Hotkey=0x%02X\n"
                 "; Key that cycles the storm type\n"
                 "StormTypeHotkey=0x%02X\n"
+                "; Key that switches the dust devils on and off\n"
+                "DustDevilsHotkey=0x%02X\n"
                 "; Show the current preset on screen when the game starts (1 = yes, 0 = no)\n"
-                "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_hotkey, g_typeHotkey, g_startupNotice ? 1 : 0);
+                "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
+                g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0);
             fclose(f);
         }
     }
-    LogLine("settings: preset %s, storm type %s, hotkeys 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key, g_types[g_stormType].key,
-        g_hotkey, g_typeHotkey, g_startupNotice ? "on" : "off");
+    LogLine("settings: preset %s, storm type %s, dust devils %s, hotkeys 0x%02X / 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key,
+        g_types[g_stormType].key, g_dustDevils ? "on" : "off", g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? "on" : "off");
 }
 
 // The game's own storm-alert banner when the HUD hooks are in; the overlay
@@ -935,6 +1065,14 @@ static void CycleStormType() {
     LogLine("storm type: %s", g_types[g_stormType].key);
 }
 
+static void ToggleDustDevils() {
+    g_dustDevils = !g_dustDevils;
+    SaveSettings();
+    ShowNotice(g_dustDevils ? "Wasteland Storms: Dust devils on" : "Wasteland Storms: Dust devils off",
+        g_dustDevils ? "Whirlwinds roam the desert in strong wind" : "No whirlwinds in the desert", 4.0f);
+    LogLine("dust devils: %s", g_dustDevils ? "on" : "off");
+}
+
 static void KeyName(int vk, char* out, int size) {
     snprintf(out, size, "0x%02X", vk);
     UINT scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
@@ -957,7 +1095,7 @@ static void CyclePreset() {
 }
 
 // -------------------------------------------------------------- frame hook --
-static bool g_f5Down = false, g_f6Down = false;
+static bool g_f5Down = false, g_f6Down = false, g_f7Down = false;
 #if WS_DEV
 static bool g_f11Down = false, g_f12Down = false;
 #endif
@@ -984,7 +1122,7 @@ static void UpdateController_hook(void* thiz, float dt) {
     TypedStormTick();
     static float switchClock = 0.0f;
     switchClock += dt;
-    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); }
+    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); EndlessStormTick(); DustDevilTick(); }
 
     // Startup notice. CPlayer::UpdateController already ticks in the menus
     // (seen live: 7 s after launch) but the weather manager only answers once
@@ -998,12 +1136,13 @@ static void UpdateController_hook(void* thiz, float dt) {
         bool stormable = g_weatherKind != WEATHER_LOCAL && !InNoStormArea();
         if (stormable) {
             startupShown = true;
-            char keyName[32], typeKeyName[32];
+            char keyName[32], typeKeyName[32], devilKeyName[32];
             KeyName(g_hotkey, keyName, sizeof(keyName));
             KeyName(g_typeHotkey, typeKeyName, sizeof(typeKeyName));
+            KeyName(g_devilHotkey, devilKeyName, sizeof(devilKeyName));
             char title[96], detail[128];
             snprintf(title, sizeof(title), "Wasteland Storms: %s, %s", g_presets[g_preset].label, g_types[g_stormType].label);
-            snprintf(detail, sizeof(detail), "%s: how often storms come. %s: storm type", keyName, typeKeyName);
+            snprintf(detail, sizeof(detail), "%s: how often storms come. %s: storm type. %s: dust devils", keyName, typeKeyName, devilKeyName);
             ShowNotice(title, detail, 5.0f);
             LogLine("startup notice shown");
         } else if (!startupWaitLogged) {
@@ -1019,6 +1158,9 @@ static void UpdateController_hook(void* thiz, float dt) {
     bool f6 = focus && (GetAsyncKeyState(g_typeHotkey) & 0x8000) != 0;
     if (f6 && !g_f6Down) CycleStormType();
     g_f6Down = f6;
+    bool f7 = focus && (GetAsyncKeyState(g_devilHotkey) & 0x8000) != 0;
+    if (f7 && !g_f7Down) ToggleDustDevils();
+    g_f7Down = f7;
 #if WS_DEV
     bool f11 = focus && (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     if (f11 && !g_f11Down) TriggerStorm("manual F11");
