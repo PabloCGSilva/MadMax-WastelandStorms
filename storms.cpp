@@ -28,7 +28,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.3-test3"
+#define WS_VERSION "0.9.3-test4"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -897,35 +897,113 @@ static void EndlessStormTick() {
 // ------------------------------------------------------------ dust devils --
 // The three CStormDebrisSpawner of global/environment_presets.blo. Offsets
 // from CStormDebrisSpawner::SetProperties / UpdatePostSim / HandleEvent
-// (GOG), relative to the object the world lookup returns, and checked on
-// every new object against plausible values before anything is written:
+// (GOG; the same in the Steam dump), relative to the object the world lookup
+// returns. A new object is checked against plausible values before anything
+// is written; its own values are kept as the "game default" of every factor.
 //   +0x178 enabled (Enable(bool), vtable +0x130; enable/disable events)
 //   +0x179 started (start/stop events; nothing spawns while 0)
-//   +0x1E4 min_wind_velocity, +0x1E8 max_objects, +0x248 spawn_probability
-// Off = probability 0 and a wind no storm reaches; those spawned already fade
-// out by themselves. sandstorm.disable (No storms) also disables the Large
-// and Huge spawners and sandstorm.stop stops all three; with dust devils on,
-// the mod switches them back on while its own disable is out.
-struct DustDevilSpawner { const char* name; uint64_t id; void* obj; bool valid; float prob; float wind; int maxObjects; };
-static DustDevilSpawner g_devils[3] = {
-    { "DustDevilsSpawner",      1688681538ull, nullptr, false, 0.0f, 0.0f, 0 },
-    { "DustDevilsSpawnerLarge", 1045054667ull, nullptr, false, 0.0f, 0.0f, 0 },
-    { "DustDevilsSpawnerHuge",  3236420454ull, nullptr, false, 0.0f, 0.0f, 0 },
-};
-static const int DD_ENABLED = 0x178, DD_STARTED = 0x179, DD_WIND = 0x1E4, DD_MAX = 0x1E8, DD_PROB = 0x248, DD_ENABLE_VSLOT = 0x130;
+//   +0x1D0 seconds of wind above the minimum, towards the next attempt
+// How they come (UpdatePostSim): while the wind speed is at least
+// min_wind_velocity the +0x1D0 clock runs (it drains otherwise); once it
+// passes a delay rolled in [spawn_delay_min, spawn_delay_max] (plus a cooldown
+// rolled in [spawn_cooldown_min, max] after a spawn) the spawner rolls
+// spawn_probability, and spawns if fewer than max_objects are alive. Each one
+// lives despawn_time seconds or until it is despawn_distance away.
+// sandstorm.disable (No storms) also disables the Large and Huge spawners and
+// sandstorm.stop stops all three; with dust devils on, the mod switches them
+// back on while its own disable is out.
+enum DustField { DF_DELAY_MIN, DF_DELAY_MAX, DF_DESPAWN_DIST, DF_WIND, DF_DESPAWN_TIME, DF_SPAWN_DIST, DF_RADIUS_X, DF_RADIUS_Z,
+    DF_COOLDOWN_MIN, DF_COOLDOWN_MAX, DF_PROB, DF_FLOAT_COUNT };
+static const int g_dustFieldOffset[DF_FLOAT_COUNT] = { 0x1D4, 0x1D8, 0x1E0, 0x1E4, 0x1F0, 0x1F8, 0x1FC, 0x200, 0x240, 0x244, 0x248 };
+struct DustParams { float f[DF_FLOAT_COUNT]; int maxObjects; };
+static const int DD_ENABLED = 0x178, DD_STARTED = 0x179, DD_WIND_CLOCK = 0x1D0, DD_MAX = 0x1E8, DD_ENABLE_VSLOT = 0x130;
 static const float DD_OFF_WIND = 1.0e9f;
+
+struct DustDevilSpawner { const char* name; uint64_t id; void* obj; bool valid; DustParams game; };
+enum { DD_SMALL = 0, DD_LARGE, DD_HUGE };
+static DustDevilSpawner g_devils[3] = {
+    { "DustDevilsSpawner",      1688681538ull, nullptr, false, {} },
+    { "DustDevilsSpawnerLarge", 1045054667ull, nullptr, false, {} },
+    { "DustDevilsSpawnerHuge",  3236420454ull, nullptr, false, {} },
+};
 static bool g_dustDevils = true;
 
-static bool ReadDustDevil(uint8_t* p, float* prob, float* wind, int* maxObjects, uint8_t* enabled, uint8_t* started) {
+// The tuning factors, Ctrl+Numpad 1..7: each press goes one level up and
+// wraps from the highest back to the lowest. Ctrl+Numpad 0: all back to the
+// game's own values.
+enum DustFactor { FAC_WIND = 0, FAC_RHYTHM, FAC_COUNT, FAC_LIFETIME, FAC_DISTANCE, FAC_COOLDOWN, FAC_SIZE, FAC_TOTAL };
+struct DustFactorInfo { const char* key; const char* label; int levels; int gameLevel; const char* levelText[5]; };
+static const DustFactorInfo g_factors[FAC_TOTAL] = {
+    { "Wind",     "Wind they need", 5, 2, { "Only in very strong wind", "Strong wind", "Game default", "Light wind too", "Even with no wind" } },
+    { "Rhythm",   "Rhythm",         5, 2, { "Very rare (x4 slower)", "Rare (x2 slower)", "Game default", "Often (x2 faster)", "Very often (x4 faster)" } },
+    { "Count",    "How many",       5, 2, { "A third", "Two thirds", "Game default", "Twice as many", "Four times as many" } },
+    { "Lifetime", "How long they last", 5, 2, { "A quarter", "Half", "Game default", "Twice as long", "Four times as long" } },
+    { "Distance", "How far away",   5, 2, { "Very close (x0.25)", "Close (x0.5)", "Game default", "Far (x2)", "Very far (x4)" } },
+    { "Cooldown", "Pause after one", 5, 1, { "None", "Game default (0-1 s)", "1-5 s", "5-15 s", "15-30 s" } },
+    { "Size",     "Size",           4, 1, { "Small only", "Game default (all sizes)", "Large and huge", "Huge only" } },
+};
+static int g_factorLevel[FAC_TOTAL] = { 2, 2, 2, 2, 2, 1, 1 };
+static const float g_windMul[5] = { 2.0f, 1.5f, 1.0f, 0.5f, 0.0f };
+static const float g_delayMul[5] = { 4.0f, 2.0f, 1.0f, 0.5f, 0.25f };
+static const float g_probMul[5] = { 0.5f, 0.75f, 1.0f, 1.5f, 2.0f };
+static const float g_countMul[5] = { 0.34f, 0.67f, 1.0f, 2.0f, 4.0f };
+static const float g_lifeMul[5] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
+static const float g_distMul[5] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
+static const float g_cooldown[5][2] = { { 0.0f, 0.0f }, { -1.0f, -1.0f }, { 1.0f, 5.0f }, { 5.0f, 15.0f }, { 15.0f, 30.0f } };   // -1 = game's
+
+static bool SpawnerInSize(int which) {
+    switch (g_factorLevel[FAC_SIZE]) {
+    case 0: return which == DD_SMALL;
+    case 2: return which != DD_SMALL;
+    case 3: return which == DD_HUGE;
+    }
+    return true;
+}
+
+static DustParams DustTarget(const DustDevilSpawner& d, int which) {
+    DustParams t = d.game;
+    if (!g_dustDevils || !SpawnerInSize(which)) { t.f[DF_PROB] = 0.0f; t.f[DF_WIND] = DD_OFF_WIND; return t; }
+    t.f[DF_WIND] *= g_windMul[g_factorLevel[FAC_WIND]];
+    t.f[DF_DELAY_MIN] *= g_delayMul[g_factorLevel[FAC_RHYTHM]];
+    t.f[DF_DELAY_MAX] *= g_delayMul[g_factorLevel[FAC_RHYTHM]];
+    t.f[DF_PROB] *= g_probMul[g_factorLevel[FAC_RHYTHM]];
+    if (t.f[DF_PROB] > 1.0f) t.f[DF_PROB] = 1.0f;
+    t.maxObjects = (int)(d.game.maxObjects * g_countMul[g_factorLevel[FAC_COUNT]] + 0.5f);
+    if (t.maxObjects < 1) t.maxObjects = 1;
+    t.f[DF_DESPAWN_TIME] *= g_lifeMul[g_factorLevel[FAC_LIFETIME]];
+    float dist = g_distMul[g_factorLevel[FAC_DISTANCE]];
+    t.f[DF_SPAWN_DIST] *= dist; t.f[DF_RADIUS_X] *= dist; t.f[DF_RADIUS_Z] *= dist; t.f[DF_DESPAWN_DIST] *= dist;
+    const float* cd = g_cooldown[g_factorLevel[FAC_COOLDOWN]];
+    if (cd[0] >= 0.0f) { t.f[DF_COOLDOWN_MIN] = cd[0]; t.f[DF_COOLDOWN_MAX] = cd[1]; }
+    return t;
+}
+
+static bool ReadDustDevil(uint8_t* p, DustParams* out, uint8_t* enabled, uint8_t* started, float* windClock) {
     __try {
-        *prob = *(float*)(p + DD_PROB); *wind = *(float*)(p + DD_WIND); *maxObjects = *(int*)(p + DD_MAX);
-        *enabled = p[DD_ENABLED]; *started = p[DD_STARTED];
+        for (int i = 0; i < DF_FLOAT_COUNT; i++) out->f[i] = *(float*)(p + g_dustFieldOffset[i]);
+        out->maxObjects = *(int*)(p + DD_MAX);
+        *enabled = p[DD_ENABLED]; *started = p[DD_STARTED]; *windClock = *(float*)(p + DD_WIND_CLOCK);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static void WriteDustDevil(uint8_t* p, float prob, float wind) {
-    __try { *(float*)(p + DD_PROB) = prob; *(float*)(p + DD_WIND) = wind; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+static void WriteDustDevil(uint8_t* p, const DustParams& v) {
+    __try {
+        for (int i = 0; i < DF_FLOAT_COUNT; i++) *(float*)(p + g_dustFieldOffset[i]) = v.f[i];
+        *(int*)(p + DD_MAX) = v.maxObjects;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static bool SameParams(const DustParams& a, const DustParams& b) {
+    return memcmp(a.f, b.f, sizeof(a.f)) == 0 && a.maxObjects == b.maxObjects;
+}
+
+static bool PlausibleSpawner(const DustParams& v, uint8_t enabled, uint8_t started) {
+    return v.f[DF_PROB] > 0.0f && v.f[DF_PROB] <= 1.0f && v.f[DF_WIND] > 0.0f && v.f[DF_WIND] < 50.0f && v.maxObjects >= 1 && v.maxObjects <= 64
+        && v.f[DF_DELAY_MIN] >= 0.0f && v.f[DF_DELAY_MAX] >= v.f[DF_DELAY_MIN] && v.f[DF_DELAY_MAX] < 1000.0f
+        && v.f[DF_DESPAWN_TIME] > 0.0f && v.f[DF_DESPAWN_TIME] < 10000.0f && v.f[DF_SPAWN_DIST] >= 0.0f && v.f[DF_SPAWN_DIST] < 10000.0f
+        && v.f[DF_DESPAWN_DIST] > 0.0f && v.f[DF_DESPAWN_DIST] < 100000.0f && v.f[DF_COOLDOWN_MIN] >= 0.0f && v.f[DF_COOLDOWN_MAX] < 1000.0f
+        && enabled <= 1 && started <= 1;
 }
 
 // CStormDebrisSpawner::Enable(true) through the vtable, only if the function
@@ -943,33 +1021,47 @@ static bool EnableSpawner(uint8_t* p) {
 // Once a second, with the world loaded.
 static void DustDevilTick() {
     if (!g_weather.ok) return;
-    for (DustDevilSpawner& d : g_devils) {
+    static float windLogClock = 0.0f;
+    bool logWind = (windLogClock += 1.0f) >= 30.0f;
+    if (logWind) windLogClock = 0.0f;
+    char windText[200] = "";
+    for (int which = 0; which < 3; which++) {
+        DustDevilSpawner& d = g_devils[which];
         uint8_t* p = (uint8_t*)FindGameObjectByIdAndRelease(d.id);
         if (!p) continue;
-        float prob, wind; int maxObjects; uint8_t enabled, started;
-        if (!ReadDustDevil(p, &prob, &wind, &maxObjects, &enabled, &started)) continue;
-        bool ours = prob == 0.0f && wind == DD_OFF_WIND;
+        DustParams now; uint8_t enabled, started; float windClock;
+        if (!ReadDustDevil(p, &now, &enabled, &started, &windClock)) continue;
         if (p != d.obj) {
             d.obj = p;
-            bool plausible = prob > 0.0f && prob <= 1.0f && wind > 0.0f && wind < 50.0f && maxObjects >= 1 && maxObjects <= 64 && enabled <= 1 && started <= 1;
-            if (plausible) { d.prob = prob; d.wind = wind; d.maxObjects = maxObjects; d.valid = true; }
-            else d.valid = d.valid && ours;      // same spawner found again, still switched off by us
-            LogLine("dust devils: %s at %p: probability %g, min wind %g, max %d, enabled %d, started %d -> %s", d.name, p, prob, wind, maxObjects,
+            d.valid = PlausibleSpawner(now, enabled, started);
+            if (d.valid) d.game = now;
+            LogLine("dust devils: %s at %p: probability %g, min wind %g, delay %g-%g s, cooldown %g-%g s, max %d, lifetime %g s, distance %g (radius %g x %g, gone at %g), enabled %d, started %d -> %s",
+                d.name, p, now.f[DF_PROB], now.f[DF_WIND], now.f[DF_DELAY_MIN], now.f[DF_DELAY_MAX], now.f[DF_COOLDOWN_MIN], now.f[DF_COOLDOWN_MAX],
+                now.maxObjects, now.f[DF_DESPAWN_TIME], now.f[DF_SPAWN_DIST], now.f[DF_RADIUS_X], now.f[DF_RADIUS_Z], now.f[DF_DESPAWN_DIST],
                 enabled, started, d.valid ? "OK" : "unexpected values, left alone");
         }
         if (!d.valid) continue;
-        if (!g_dustDevils) {
-            if (!ours) { WriteDustDevil(p, 0.0f, DD_OFF_WIND); LogLine("dust devils: %s switched off", d.name); }
-            continue;
+        DustParams want = DustTarget(d, which);
+        if (!SameParams(now, want)) {
+            WriteDustDevil(p, want);
+            LogLine("dust devils: %s set: probability %g, min wind %g, delay %g-%g s, cooldown %g-%g s, max %d, lifetime %g s, distance %g, gone at %g",
+                d.name, want.f[DF_PROB], want.f[DF_WIND], want.f[DF_DELAY_MIN], want.f[DF_DELAY_MAX], want.f[DF_COOLDOWN_MIN], want.f[DF_COOLDOWN_MAX],
+                want.maxObjects, want.f[DF_DESPAWN_TIME], want.f[DF_SPAWN_DIST], want.f[DF_DESPAWN_DIST]);
         }
-        if (ours) { WriteDustDevil(p, d.prob, d.wind); LogLine("dust devils: %s back on (probability %g, min wind %g)", d.name, d.prob, d.wind); }
-        if (!g_modDisabled) continue;
+        if (logWind) {
+            size_t l = strlen(windText);
+            snprintf(windText + l, sizeof(windText) - l, "%s%s %.1f s (%s, %s)", l ? ", " : "", which == DD_SMALL ? "small" : which == DD_LARGE ? "large" : "huge",
+                windClock, enabled ? "enabled" : "disabled", started ? "started" : "stopped");
+        }
+        if (!g_dustDevils || !g_modDisabled) continue;
         if (!enabled) LogLine("dust devils: %s re-enabled after No storms: %s", d.name, EnableSpawner(p) ? "done" : "Enable() not as expected, skipped");
         if (!started) {
             __try { p[DD_STARTED] = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
             LogLine("dust devils: %s started again after No storms", d.name);
         }
     }
+    // the clock grows only while the wind is strong enough for that spawner
+    if (logWind && windText[0] && g_dustDevils) LogLine("dust devils: wind clock %s", windText);
 }
 
 // ------------------------------------------------------------- settings --
@@ -986,6 +1078,12 @@ static void SaveSettings() {
     WritePrivateProfileStringA("WastelandStorms", "Preset", g_presets[g_preset].key, g_iniPath);
     WritePrivateProfileStringA("WastelandStorms", "StormType", g_types[g_stormType].key, g_iniPath);
     WritePrivateProfileStringA("WastelandStorms", "DustDevils", g_dustDevils ? "On" : "Off", g_iniPath);
+    for (int i = 0; i < FAC_TOTAL; i++) {
+        char key[48], value[8];
+        snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
+        snprintf(value, sizeof(value), "%d", g_factorLevel[i] + 1);
+        WritePrivateProfileStringA("WastelandStorms", key, value, g_iniPath);
+    }
 }
 
 static int ReadKey(const char* name, const char* def) {
@@ -1009,6 +1107,12 @@ static void LoadSettings() {
     g_devilHotkey = ReadKey("DustDevilsHotkey", "0x76");
     GetPrivateProfileStringA("WastelandStorms", "DustDevils", "On", buf, sizeof(buf), g_iniPath);
     g_dustDevils = _stricmp(buf, "Off") != 0;
+    for (int i = 0; i < FAC_TOTAL; i++) {
+        char key[48];
+        snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
+        int level = GetPrivateProfileIntA("WastelandStorms", key, g_factors[i].gameLevel + 1, g_iniPath) - 1;
+        g_factorLevel[i] = level >= 0 && level < g_factors[i].levels ? level : g_factors[i].gameLevel;
+    }
     g_startupNotice = GetPrivateProfileIntA("WastelandStorms", "StartupNotice", 1, g_iniPath) != 0;
     // write a complete, commented file the first time
     if (GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) {
@@ -1029,12 +1133,17 @@ static void LoadSettings() {
                 "StormTypeHotkey=0x%02X\n"
                 "; Key that switches the dust devils on and off\n"
                 "DustDevilsHotkey=0x%02X\n"
+                "; Dust devil tuning, also changed in game with Ctrl+Numpad 1-7 (Ctrl+Numpad 0 = the game's own values).\n"
+                "; Levels 1-5 (Size 1-4); the game's own: Wind, Rhythm, Count, Lifetime, Distance = 3, Cooldown = 2,\n"
+                "; Size = 2 (1 small only, 2 all sizes, 3 large and huge, 4 huge only)\n"
                 "; Show the current preset on screen when the game starts (1 = yes, 0 = no)\n"
                 "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
                 g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0);
             fclose(f);
         }
     }
+    LogLine("settings: dust devil levels wind %d, rhythm %d, count %d, lifetime %d, distance %d, cooldown %d, size %d",
+        g_factorLevel[0] + 1, g_factorLevel[1] + 1, g_factorLevel[2] + 1, g_factorLevel[3] + 1, g_factorLevel[4] + 1, g_factorLevel[5] + 1, g_factorLevel[6] + 1);
     LogLine("settings: preset %s, storm type %s, dust devils %s, hotkeys 0x%02X / 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key,
         g_types[g_stormType].key, g_dustDevils ? "on" : "off", g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? "on" : "off");
 }
@@ -1069,8 +1178,24 @@ static void ToggleDustDevils() {
     g_dustDevils = !g_dustDevils;
     SaveSettings();
     ShowNotice(g_dustDevils ? "Wasteland Storms: Dust devils on" : "Wasteland Storms: Dust devils off",
-        g_dustDevils ? "Whirlwinds roam the desert in strong wind" : "No whirlwinds in the desert", 4.0f);
+        g_dustDevils ? "Ctrl+Numpad 1-7 tune them, Ctrl+Numpad 0 resets" : "No whirlwinds in the desert", 4.0f);
     LogLine("dust devils: %s", g_dustDevils ? "on" : "off");
+}
+
+static void StepDustFactor(int f) {
+    g_factorLevel[f] = (g_factorLevel[f] + 1) % g_factors[f].levels;
+    SaveSettings();
+    char title[96];
+    snprintf(title, sizeof(title), "Dust devils: %s %d/%d", g_factors[f].label, g_factorLevel[f] + 1, g_factors[f].levels);
+    ShowNotice(title, g_factors[f].levelText[g_factorLevel[f]], 3.0f);
+    LogLine("dust devils: %s level %d (%s)", g_factors[f].key, g_factorLevel[f] + 1, g_factors[f].levelText[g_factorLevel[f]]);
+}
+
+static void ResetDustFactors() {
+    for (int i = 0; i < FAC_TOTAL; i++) g_factorLevel[i] = g_factors[i].gameLevel;
+    SaveSettings();
+    ShowNotice("Dust devils: game default", "Every setting back to the game's own", 3.0f);
+    LogLine("dust devils: all factors back to the game's own");
 }
 
 static void KeyName(int vk, char* out, int size) {
@@ -1161,6 +1286,15 @@ static void UpdateController_hook(void* thiz, float dt) {
     bool f7 = focus && (GetAsyncKeyState(g_devilHotkey) & 0x8000) != 0;
     if (f7 && !g_f7Down) ToggleDustDevils();
     g_f7Down = f7;
+    // Ctrl+Numpad 0..7 (with NumLock on; Shift+Numpad would arrive as Home,
+    // arrows... so Ctrl is the modifier)
+    static bool numDown[8] = {};
+    bool ctrl = focus && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    for (int k = 0; k < 8; k++) {
+        bool down = ctrl && (GetAsyncKeyState(VK_NUMPAD0 + k) & 0x8000) != 0;
+        if (down && !numDown[k]) { if (k == 0) ResetDustFactors(); else StepDustFactor(k - 1); }
+        numDown[k] = down;
+    }
 #if WS_DEV
     bool f11 = focus && (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     if (f11 && !g_f11Down) TriggerStorm("manual F11");
