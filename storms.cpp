@@ -28,7 +28,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.3-test1"
+#define WS_VERSION "0.9.3-test2"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -508,6 +508,7 @@ struct WeatherReading { bool ok; int index; int weatherId; float timer; };
 static WeatherReading g_weather = { false, -1, 0, 0.0f };
 static WeatherKind g_weatherKind = WEATHER_UNKNOWN;
 static float g_weatherClock = 0.0f, g_gameTime = 0.0f, g_stormStartedAt = -1.0f;
+static float g_enterRefresh = 0.0f;    // Permanent: game seconds since the storm arrived or was last refreshed
 static float g_worldReadyAt = -1.0f;   // game time when the weather manager first answered
 static float g_weatherAcquiredAt = -1.0f;   // ...and when it last started answering again
 static int g_worldLoads = 0;           // worlds seen: weather signal acquired, or a new storm graph (see WatchEncounterGraph)
@@ -557,10 +558,35 @@ static void* FindWeatherManager() {
     return byId ? (void*)((uintptr_t)byId - 0x10) : nullptr;
 }
 
+#if WS_DEV
+// Research: the storm locations' "sandstorm active time" CTimeTrigger (300 s),
+// objectid 753151415 in a00_sandstorm.blo, 2485738685 in a00_thunderstorm.blo.
+// Can the world lookup find it, and where does its 300.0 sit?
+static void ProbeStormTimers() {
+    static const uint64_t ids[2] = { 753151415ull, 2485738685ull };
+    for (int i = 0; i < 2; i++) {
+        void* obj = FindGameObjectByIdAndRelease(ids[i]);
+        char where[160] = "";
+        __try {
+            for (int k = 0; obj && k < 0x200; k += 4)
+                if (*(const float*)((const uint8_t*)obj + k) == 300.0f) {
+                    size_t l = strlen(where);
+                    snprintf(where + l, sizeof(where) - l, " +0x%X", k);
+                }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { strcat_s(where, " (unreadable)"); }
+        LogLine("storm timer object %llu (%s): %p, 300.0 at%s", ids[i], i ? "thunderstorm" : "sandstorm", obj, where[0] ? where : " none");
+    }
+}
+#endif
+
 static void OnWeatherChanged(const WeatherReading& prev, WeatherKind prevKind, const WeatherReading& now, WeatherKind kind) {
     if (kind == WEATHER_STORM && prevKind != WEATHER_STORM) {
         g_stormStartedAt = g_gameTime;
+        g_enterRefresh = 0.0f;
         LogLine("storm arrived: %s", WeatherName(now.weatherId));
+#if WS_DEV
+        ProbeStormTimers();
+#endif
     } else if (prevKind == WEATHER_STORM && kind != WEATHER_STORM) {
         LogLine("storm ended: %s after %.0f s", WeatherName(prev.weatherId), g_stormStartedAt >= 0.0f ? g_gameTime - g_stormStartedAt : -1.0f);
         g_stormStartedAt = -1.0f;
@@ -616,7 +642,7 @@ static const StormPresetInfo g_presets[STORM_PRESET_COUNT] = {
     { "Frequent (4-9 min of clear sky between storms)",   true,  240.0f,  540.0f, "Frequent",  "Frequent",  "4-9 minutes of clear sky between storms" },
     { "Uncommon (10-30 min of clear sky between storms)", true,  600.0f, 1800.0f, "Uncommon",  "Uncommon",  "10-30 minutes of clear sky between storms" },
     { "Random (0-60 min, can be back to back)",           true,    0.0f, 3600.0f, "Random",    "Random",    "0-60 minutes, storms can come back to back" },
-    { "Permanent (the next storm as soon as one ends)",   true,    0.0f,    0.0f, "Permanent", "Permanent", "The next storm forms as soon as one ends" },
+    { "Permanent (a storm that does not end)",            true,    0.0f,    0.0f, "Permanent", "Permanent", "A storm that does not end" },
 };
 // Used only without a weather signal: a storm's full measured length.
 static const float STORM_MEASURED_TOTAL_S = 370.0f;
@@ -630,6 +656,9 @@ static int g_preset = STORM_VANILLA;
 static SchedState g_sched = SCHED_GAP;
 static float g_nextDelay = 0.0f, g_awaitingFor = 0.0f;
 static int g_triggers = 0, g_arrived = 0, g_missed = 0;
+// Permanent: sandstorm.enter again this long after the last one (the storm's
+// own timer runs 300 s from sandstorm.enter, a little before it reaches Max).
+static const float STORM_ENTER_REFRESH_S = 200.0f;
 
 static float RollDelay() {
     const StormPresetInfo& p = g_presets[g_preset];
@@ -637,11 +666,42 @@ static float RollDelay() {
     return p.minSeconds + t * (p.maxSeconds - p.minSeconds);
 }
 
+// Storm type. storm.trigger runs encounter_system.gsrc: sandstorm.unload,
+// one frame, then a Selection node fed on its "random" pin sends either
+// sandstorm.load or thunderstorm.load. For a chosen type the mod sends that
+// pair itself (the load half a second after the unload) and skips the graph.
+enum StormType { TYPE_ANY = 0, TYPE_SAND, TYPE_THUNDER, TYPE_COUNT };
+struct StormTypeInfo { const char* key; const char* label; const char* detail; const char* loadEvent; };
+static const StormTypeInfo g_types[TYPE_COUNT] = {
+    { "Any",     "Any storm",     "The game picks sandstorm or thunderstorm", nullptr },
+    { "Sand",    "Sandstorms",    "The mod's storms are sandstorms",          "sandstorm.load" },
+    { "Thunder", "Thunderstorms", "The mod's storms are thunderstorms",       "thunderstorm.load" },
+};
+static int g_stormType = TYPE_ANY;
+static int g_wantedType = TYPE_ANY;       // type of the last storm the mod raised
+static float g_typedLoadAt = -1.0f;       // game time to send the load half of a typed storm
+
 static void TriggerStorm(const char* why) {
     if (!SendEventMsg) return;
     g_triggers++;
-    SendEventMsg("storm.trigger");
-    LogLine("storm triggered (%s, #%d)", why, g_triggers);
+    g_wantedType = g_stormType;
+    if (g_stormType == TYPE_ANY) {
+        SendEventMsg("storm.trigger");
+        LogLine("storm triggered (%s, #%d)", why, g_triggers);
+        return;
+    }
+    SendEventMsg("sandstorm.unload");
+    g_typedLoadAt = g_gameTime + 0.5f;
+    LogLine("storm triggered (%s, #%d): sandstorm.unload, %s next", why, g_triggers, g_types[g_stormType].loadEvent);
+}
+
+// Every frame: the second half of a typed storm.
+static void TypedStormTick() {
+    if (g_typedLoadAt < 0.0f || g_gameTime < g_typedLoadAt) return;
+    g_typedLoadAt = -1.0f;
+    if (!SendEventMsg || g_wantedType == TYPE_ANY) return;
+    SendEventMsg(g_types[g_wantedType].loadEvent);
+    LogLine("sent %s", g_types[g_wantedType].loadEvent);
 }
 
 static void StartGap(const char* why) {
@@ -697,7 +757,8 @@ static void SchedulerTick(float dt) {
         if (storm) {
             g_arrived++;
             g_sched = SCHED_IN_STORM;
-            LogLine("storm #%d reached the player after %.0f s", g_triggers, g_awaitingFor);
+            LogLine("storm #%d reached the player after %.0f s (type wanted: %s, came: %s)", g_triggers, g_awaitingFor,
+                g_types[g_wantedType].key, WeatherName(g_weather.weatherId));
             return;
         }
         g_awaitingFor += dt;
@@ -711,7 +772,19 @@ static void SchedulerTick(float dt) {
         return;
 
     case SCHED_IN_STORM:
-        if (!storm) StartGap("storm over");
+        if (!storm) { StartGap("storm over"); return; }
+        // Permanent: each storm location (a00_sandstorm / a00_thunderstorm)
+        // ends itself with the CTimeTrigger "sandstorm active time", 300 s
+        // started by sandstorm.enter, which then sends sandstorm.stop. Sending
+        // sandstorm.enter again before it runs out is meant to restart it.
+        if (g_preset == STORM_PERMANENT) {
+            g_enterRefresh += dt;
+            if (g_enterRefresh >= STORM_ENTER_REFRESH_S) {
+                g_enterRefresh = 0.0f;
+                SendEventMsg("sandstorm.enter");
+                LogLine("Permanent: sent sandstorm.enter %.0f s into the storm", g_gameTime - g_stormStartedAt);
+            }
+        }
         return;
     }
 }
@@ -785,10 +858,19 @@ void Notice_Init();
 void Notice_Show(const char* title, const char* detail, int milliseconds);
 
 static int g_hotkey = VK_F5;
+static int g_typeHotkey = VK_F6;
 static bool g_startupNotice = true;
 
 static void SaveSettings() {
     WritePrivateProfileStringA("WastelandStorms", "Preset", g_presets[g_preset].key, g_iniPath);
+    WritePrivateProfileStringA("WastelandStorms", "StormType", g_types[g_stormType].key, g_iniPath);
+}
+
+static int ReadKey(const char* name, const char* def) {
+    char buf[32];
+    GetPrivateProfileStringA("WastelandStorms", name, def, buf, sizeof(buf), g_iniPath);
+    int key = (int)strtol(buf, nullptr, 0);
+    return key > 0 && key < 256 ? key : (int)strtol(def, nullptr, 0);
 }
 
 static void LoadSettings() {
@@ -797,9 +879,11 @@ static void LoadSettings() {
     for (int i = 0; i < STORM_PRESET_COUNT; i++)
         if (_stricmp(buf, g_presets[i].key) == 0) g_preset = i;
     if (_stricmp(buf, "Off") == 0) g_preset = STORM_VANILLA;      // the name up to 0.9.2
-    GetPrivateProfileStringA("WastelandStorms", "Hotkey", "0x74", buf, sizeof(buf), g_iniPath);
-    int key = (int)strtol(buf, nullptr, 0);
-    if (key > 0 && key < 256) g_hotkey = key;
+    GetPrivateProfileStringA("WastelandStorms", "StormType", "Any", buf, sizeof(buf), g_iniPath);
+    for (int i = 0; i < TYPE_COUNT; i++)
+        if (_stricmp(buf, g_types[i].key) == 0) g_stormType = i;
+    g_hotkey = ReadKey("Hotkey", "0x74");
+    g_typeHotkey = ReadKey("StormTypeHotkey", "0x75");
     g_startupNotice = GetPrivateProfileIntA("WastelandStorms", "StartupNotice", 1, g_iniPath) != 0;
     // write a complete, commented file the first time
     if (GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) {
@@ -810,14 +894,19 @@ static void LoadSettings() {
                 "[WastelandStorms]\n"
                 "; Vanilla, NoStorms, Frequent, Uncommon, Random or Permanent\n"
                 "Preset=%s\n"
+                "; Any (the game picks), Sand or Thunder: the type of the storms the mod raises\n"
+                "StormType=%s\n"
                 "; Key that cycles the presets, as a Windows virtual-key code (0x74 = F5, 0x75 = F6, ...)\n"
                 "Hotkey=0x%02X\n"
+                "; Key that cycles the storm type\n"
+                "StormTypeHotkey=0x%02X\n"
                 "; Show the current preset on screen when the game starts (1 = yes, 0 = no)\n"
-                "StartupNotice=%d\n", g_presets[g_preset].key, g_hotkey, g_startupNotice ? 1 : 0);
+                "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_hotkey, g_typeHotkey, g_startupNotice ? 1 : 0);
             fclose(f);
         }
     }
-    LogLine("settings: preset %s, hotkey 0x%02X, startup notice %s", g_presets[g_preset].key, g_hotkey, g_startupNotice ? "on" : "off");
+    LogLine("settings: preset %s, storm type %s, hotkeys 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key, g_types[g_stormType].key,
+        g_hotkey, g_typeHotkey, g_startupNotice ? "on" : "off");
 }
 
 // The game's own storm-alert banner when the HUD hooks are in; the overlay
@@ -837,6 +926,21 @@ static void ShowPresetNotice(int ms) {
     ShowNotice(title, g_presets[g_preset].detail, ms / 1000.0f);
 }
 
+static void CycleStormType() {
+    g_stormType = (g_stormType + 1) % TYPE_COUNT;
+    SaveSettings();
+    char title[96];
+    snprintf(title, sizeof(title), "Wasteland Storms: %s", g_types[g_stormType].label);
+    ShowNotice(title, g_types[g_stormType].detail, 4.0f);
+    LogLine("storm type: %s", g_types[g_stormType].key);
+}
+
+static void KeyName(int vk, char* out, int size) {
+    snprintf(out, size, "0x%02X", vk);
+    UINT scan = MapVirtualKeyA(vk, MAPVK_VK_TO_VSC);
+    if (scan) GetKeyNameTextA((LONG)(scan << 16), out, size);
+}
+
 static void CyclePreset() {
     g_preset = (g_preset + 1) % STORM_PRESET_COUNT;
     SaveSettings();
@@ -853,7 +957,7 @@ static void CyclePreset() {
 }
 
 // -------------------------------------------------------------- frame hook --
-static bool g_f5Down = false;
+static bool g_f5Down = false, g_f6Down = false;
 #if WS_DEV
 static bool g_f11Down = false, g_f12Down = false;
 #endif
@@ -877,6 +981,7 @@ static void UpdateController_hook(void* thiz, float dt) {
 
     WeatherTick(dt);
     SchedulerTick(dt);
+    TypedStormTick();
     static float switchClock = 0.0f;
     switchClock += dt;
     if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); }
@@ -893,12 +998,12 @@ static void UpdateController_hook(void* thiz, float dt) {
         bool stormable = g_weatherKind != WEATHER_LOCAL && !InNoStormArea();
         if (stormable) {
             startupShown = true;
-            char keyName[32] = "F5";
-            UINT scan = MapVirtualKeyA(g_hotkey, MAPVK_VK_TO_VSC);
-            if (scan) GetKeyNameTextA((LONG)(scan << 16), keyName, sizeof(keyName));
-            char title[96], detail[96];
-            snprintf(title, sizeof(title), "Wasteland Storms: %s", g_presets[g_preset].label);
-            snprintf(detail, sizeof(detail), "Press %s to change how often storms come", keyName);
+            char keyName[32], typeKeyName[32];
+            KeyName(g_hotkey, keyName, sizeof(keyName));
+            KeyName(g_typeHotkey, typeKeyName, sizeof(typeKeyName));
+            char title[96], detail[128];
+            snprintf(title, sizeof(title), "Wasteland Storms: %s, %s", g_presets[g_preset].label, g_types[g_stormType].label);
+            snprintf(detail, sizeof(detail), "%s: how often storms come. %s: storm type", keyName, typeKeyName);
             ShowNotice(title, detail, 5.0f);
             LogLine("startup notice shown");
         } else if (!startupWaitLogged) {
@@ -911,6 +1016,9 @@ static void UpdateController_hook(void* thiz, float dt) {
     bool f5 = focus && (GetAsyncKeyState(g_hotkey) & 0x8000) != 0;
     if (f5 && !g_f5Down) CyclePreset();
     g_f5Down = f5;
+    bool f6 = focus && (GetAsyncKeyState(g_typeHotkey) & 0x8000) != 0;
+    if (f6 && !g_f6Down) CycleStormType();
+    g_f6Down = f6;
 #if WS_DEV
     bool f11 = focus && (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
     if (f11 && !g_f11Down) TriggerStorm("manual F11");
