@@ -28,7 +28,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.3-test5"
+#define WS_VERSION "0.9.3-test6"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -84,9 +84,10 @@ static GameSignature g_sigs[] = {
     { "GameGuiMessageQueuePush", "48 89 74 24 10 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B6 F2 48 8B F9 48 85 C0", false, 0, 0, false },
     { "CLocator::GetLocalizedStringRaw", "40 53 48 83 EC 30 4C 8B 41 28 8B DA 49 8B 40 08 80 78 49 00 75 ?? 39 50 18", false, 0, 0, false },
     { "CNodeActivationTagCallback::Register (environment manager pointer)", "F3 0F 11 11 4C 8B C1 48 8B 0D ?? ?? ?? ?? 44 8B CA 48 8D 15 ?? ?? ?? ??", false, 0, 0, false },
+    { "CLandscapeManager::UpdateEnvironmentPresets", "40 53 48 83 EC 30 48 8B D9 48 83 C1 78 0F 29 74 24 20 0F 28 F1 E8 ?? ?? ?? ?? 48 8D 8B C8 62 01 00", false, 0, 0, false },
     { "CGameModule::GetWindVelocityPhysics (landscape manager pointer)", "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D9 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34", false, 0, 0, false },
 };
-enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_WIND, SIG_COUNT };
+enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_ENVUPDATE, SIG_WIND, SIG_COUNT };
 
 // The Steam build (exe timestamp 0x5628A448) runs its code from the
 // protector's .xpdata section, re-encoded: register-to-register instructions
@@ -105,6 +106,7 @@ static const char* g_steamPatterns[] = {
     "48 89 74 24 10 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B6 F2 48 89 CF 48 85 C0",
     "53 48 83 EC 30 4C 8B 41 28 89 D3 49 8B 40 08 80 78 49 00 75 ?? 39 50 18",
     "F3 0F 11 11 49 89 C8 48 8B 0D ?? ?? ?? ?? 41 89 D1 48 8D 15 ?? ?? ?? ??",
+    "53 48 83 EC 30 48 89 CB 48 83 C1 78 0F 29 74 24 20 0F 28 F1 E8 ?? ?? ?? ?? 48 8D 8B C8 62 01 00",
     "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 89 CB 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34",
 };
 static_assert(sizeof(g_steamPatterns) / sizeof(g_steamPatterns[0]) == SIG_COUNT, "one Steam form per signature");
@@ -914,6 +916,27 @@ static float g_windBase = 0.0f, g_windWritten = -1.0f;
 static bool g_windHasBase = false;
 static int g_windGameWrites = 0, g_windModWrites = 0;
 
+static int g_envUpdates = 0, g_envWindChanges = 0;
+static void ApplyWind(float* w);
+
+// CLandscapeManager::UpdateEnvironmentPresets runs the environment preset
+// manager (+0x162C8; the wind block is its +0x6B4) every frame. The mod
+// scales the wind right after it, so everything that reads the wind later in
+// the frame sees the mod's value. 0.9.3-test5 wrote it from the player's
+// update instead: it held on Steam but not on GOG (the readers there ran
+// between the game's write and the mod's).
+static void (*EnvUpdate_orig)(void* self, float dt) = nullptr;
+static void EnvUpdate_hook(void* self, float dt) {
+    float before = -1.0f;
+    float* w = nullptr;
+    __try { w = (float*)((uint8_t*)self + WIND_BLOCK + 12); before = *w; } __except (EXCEPTION_EXECUTE_HANDLER) { w = nullptr; }
+    EnvUpdate_orig(self, dt);
+    g_envUpdates++;
+    if (!w) return;
+    __try { if (*w != before) g_envWindChanges++; } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    ApplyWind(w);
+}
+
 static float* WindStrength() {
     if (!g_landscapeGlobal) return nullptr;
     __try {
@@ -922,10 +945,15 @@ static float* WindStrength() {
     } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
-// Every frame.
+// Every frame, from the player's update: only when the environment update
+// could not be hooked.
 static void WindTick() {
+    if (EnvUpdate_orig) return;
     float* w = WindStrength();
-    if (!w) return;
+    if (w) ApplyWind(w);
+}
+
+static void ApplyWind(float* w) {
     __try {
         float now = *w;
         if (!g_windHasBase || now != g_windWritten) {      // the game set it (or first look)
@@ -948,10 +976,10 @@ static void WindLogTick() {
     if (!w) return;
     __try {
         const float* b = w - 3;
-        LogLine("wind: direction %.2f %.2f %.2f, strength %.3f (game %.3f, level %d), effects x%.2f, physics x%.2f, next %.2f %.2f | game rewrote it %d times, mod %d times in 10 s",
-            b[0], b[1], b[2], b[3], g_windBase, g_windLevel + 1, b[4], b[5], b[6], b[7], g_windGameWrites, g_windModWrites);
+        LogLine("wind: direction %.2f %.2f %.2f, strength %.3f (game %.3f, level %d), effects x%.2f, physics x%.2f, next %.2f %.2f | game rewrote it %d times, mod %d times in 10 s; environment updates %d, wind changed inside %d",
+            b[0], b[1], b[2], b[3], g_windBase, g_windLevel + 1, b[4], b[5], b[6], b[7], g_windGameWrites, g_windModWrites, g_envUpdates, g_envWindChanges);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    g_windGameWrites = g_windModWrites = 0;
+    g_windGameWrites = g_windModWrites = g_envUpdates = g_envWindChanges = 0;
 }
 
 // ------------------------------------------------------------ dust devils --
@@ -977,6 +1005,10 @@ enum DustField { DF_DELAY_MIN, DF_DELAY_MAX, DF_DESPAWN_DIST, DF_WIND, DF_DESPAW
 static const int g_dustFieldOffset[DF_FLOAT_COUNT] = { 0x1D4, 0x1D8, 0x1E0, 0x1E4, 0x1F0, 0x1F8, 0x1FC, 0x200, 0x240, 0x244, 0x248 };
 struct DustParams { float f[DF_FLOAT_COUNT]; int maxObjects; };
 static const int DD_ENABLED = 0x178, DD_STARTED = 0x179, DD_WIND_CLOCK = 0x1D0, DD_MAX = 0x1E8, DD_ENABLE_VSLOT = 0x130;
+// SpawnRandomObject (on the full object, 0x10 before this one): the spawned
+// objects are a vector at +0x180/+0x188 (0x18 each), and nothing spawns while
+// the list of objects it can spawn (+0x1B0/+0x1B8, 4 bytes each) is empty.
+static const int DD_SPAWNED = 0x180, DD_TEMPLATES = 0x1B0;
 static const float DD_OFF_WIND = 1.0e9f;
 
 struct DustDevilSpawner { const char* name; uint64_t id; void* obj; bool valid; DustParams game; };
@@ -1038,6 +1070,21 @@ static DustParams DustTarget(const DustDevilSpawner& d, int which) {
     return t;
 }
 
+static void DustDevilCounts(uint8_t* p, int* alive, int* templates) {
+    *alive = *templates = -1;
+    __try {
+        uint8_t* b = *(uint8_t**)(p + DD_SPAWNED); uint8_t* e = *(uint8_t**)(p + DD_SPAWNED + 8);
+        if (e >= b && e - b < 0x10000) *alive = (int)((e - b) / 0x18);
+        b = *(uint8_t**)(p + DD_TEMPLATES); e = *(uint8_t**)(p + DD_TEMPLATES + 8);
+        if (e >= b && e - b < 0x10000) *templates = (int)((e - b) / 4);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static bool DustTuned() {
+    for (int i = 0; i < FAC_TOTAL; i++) if (g_factorLevel[i] != g_factors[i].gameLevel) return true;
+    return false;
+}
+
 static bool ReadDustDevil(uint8_t* p, DustParams* out, uint8_t* enabled, uint8_t* started, float* windClock) {
     __try {
         for (int i = 0; i < DF_FLOAT_COUNT; i++) out->f[i] = *(float*)(p + g_dustFieldOffset[i]);
@@ -1084,7 +1131,7 @@ static void DustDevilTick() {
     static float windLogClock = 0.0f;
     bool logWind = (windLogClock += 1.0f) >= 30.0f;
     if (logWind) windLogClock = 0.0f;
-    char windText[200] = "";
+    char windText[400] = "";
     for (int which = 0; which < 3; which++) {
         DustDevilSpawner& d = g_devils[which];
         uint8_t* p = (uint8_t*)FindGameObjectByIdAndRelease(d.id);
@@ -1109,15 +1156,21 @@ static void DustDevilTick() {
                 want.maxObjects, want.f[DF_DESPAWN_TIME], want.f[DF_SPAWN_DIST], want.f[DF_DESPAWN_DIST]);
         }
         if (logWind) {
+            int alive, templates;
+            DustDevilCounts(p, &alive, &templates);
             size_t l = strlen(windText);
-            snprintf(windText + l, sizeof(windText) - l, "%s%s %.1f s (%s, %s)", l ? ", " : "", which == DD_SMALL ? "small" : which == DD_LARGE ? "large" : "huge",
-                windClock, enabled ? "enabled" : "disabled", started ? "started" : "stopped");
+            snprintf(windText + l, sizeof(windText) - l, "%s%s %.1f s (%s, %s, %d alive, %d kinds)", l ? ", " : "", which == DD_SMALL ? "small" : which == DD_LARGE ? "large" : "huge",
+                windClock, enabled ? "enabled" : "disabled", started ? "started" : "stopped", alive, templates);
         }
-        if (!g_dustDevils || !g_modDisabled) continue;
-        if (!enabled) LogLine("dust devils: %s re-enabled after No storms: %s", d.name, EnableSpawner(p) ? "done" : "Enable() not as expected, skipped");
+        // The game keeps the spawners off at times (No storms, and e.g. on a
+        // save where storms are still locked: Large/Huge disabled, small one
+        // stopped). Tuned by the player, or under the mod's No storms, they
+        // are switched on whenever the chosen size includes them.
+        if (!g_dustDevils || !SpawnerInSize(which) || !(g_modDisabled || DustTuned())) continue;
+        if (!enabled) LogLine("dust devils: %s enabled by the mod: %s", d.name, EnableSpawner(p) ? "done" : "Enable() not as expected, skipped");
         if (!started) {
             __try { p[DD_STARTED] = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-            LogLine("dust devils: %s started again after No storms", d.name);
+            LogLine("dust devils: %s started by the mod", d.name);
         }
     }
     // the clock grows only while the wind is strong enough for that spawner
@@ -1686,6 +1739,9 @@ static void InstallMod(bool ok) {
         uintptr_t insn = g_sigs[SIG_WIND].resolved;                    // mov rax,[rip+disp32]
         g_landscapeGlobal = (void**)(insn + 7 + *(int32_t*)(insn + 3));
         LogLine("wind: landscape manager pointer at %p", (void*)g_landscapeGlobal);
+        LogLine("wind: environment update hook: %s", g_sigs[SIG_ENVUPDATE].matches == 1
+            ? InstallHook(g_sigs[SIG_ENVUPDATE].resolved, (LPVOID)EnvUpdate_hook, (LPVOID*)&EnvUpdate_orig)
+            : "signature not found, the wind is set from the player's update");
     } else {
         LogLine("wind: signature not found, the wind setting is off");
     }
