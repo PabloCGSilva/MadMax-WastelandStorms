@@ -28,7 +28,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.3-test4"
+#define WS_VERSION "0.9.3-test5"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -84,8 +84,9 @@ static GameSignature g_sigs[] = {
     { "GameGuiMessageQueuePush", "48 89 74 24 10 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B6 F2 48 8B F9 48 85 C0", false, 0, 0, false },
     { "CLocator::GetLocalizedStringRaw", "40 53 48 83 EC 30 4C 8B 41 28 8B DA 49 8B 40 08 80 78 49 00 75 ?? 39 50 18", false, 0, 0, false },
     { "CNodeActivationTagCallback::Register (environment manager pointer)", "F3 0F 11 11 4C 8B C1 48 8B 0D ?? ?? ?? ?? 44 8B CA 48 8D 15 ?? ?? ?? ??", false, 0, 0, false },
+    { "CGameModule::GetWindVelocityPhysics (landscape manager pointer)", "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D9 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34", false, 0, 0, false },
 };
-enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_COUNT };
+enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_WIND, SIG_COUNT };
 
 // The Steam build (exe timestamp 0x5628A448) runs its code from the
 // protector's .xpdata section, re-encoded: register-to-register instructions
@@ -104,6 +105,7 @@ static const char* g_steamPatterns[] = {
     "48 89 74 24 10 57 48 83 EC 20 48 8B 05 ?? ?? ?? ?? 0F B6 F2 48 89 CF 48 85 C0",
     "53 48 83 EC 30 4C 8B 41 28 89 D3 49 8B 40 08 80 78 49 00 75 ?? 39 50 18",
     "F3 0F 11 11 49 89 C8 48 8B 0D ?? ?? ?? ?? 41 89 D1 48 8D 15 ?? ?? ?? ??",
+    "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 89 CB 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34",
 };
 static_assert(sizeof(g_steamPatterns) / sizeof(g_steamPatterns[0]) == SIG_COUNT, "one Steam form per signature");
 static bool g_sigSteamForm[SIG_COUNT];
@@ -894,6 +896,64 @@ static void EndlessStormTick() {
     SendGameEvent("sandstorm.enter", "Permanent, storm timer not readable");
 }
 
+// ------------------------------------------------------------------- wind --
+// The game's wind is a block of the CLandscapeManager singleton at +0x1697C
+// that animations, vegetation, effects, flames, lights, scripts and the dust
+// devil spawners all read: [0..2] direction, [3] strength, [4] factor for
+// effects, [5] factor for physics (CGameModule::GetWindVelocityEffects /
+// ...Physics: direction * [3] * [4] or [5]; CStormDebrisSpawner uses the
+// physics one). The mod scales [3]. Who writes it is not known yet, so the
+// mod keeps the last value the game wrote as the base, re-applies its factor
+// every frame and logs how often the game writes it back.
+static void** g_landscapeGlobal = nullptr;
+static const int WIND_BLOCK = 0x1697C;
+static const float g_windLevels[5] = { 0.0f, 0.5f, 1.0f, 2.0f, 4.0f };
+static const char* g_windLevelText[5] = { "Calm (no wind)", "Half the wind", "Game default", "Twice the wind", "Four times the wind" };
+static int g_windLevel = 2;
+static float g_windBase = 0.0f, g_windWritten = -1.0f;
+static bool g_windHasBase = false;
+static int g_windGameWrites = 0, g_windModWrites = 0;
+
+static float* WindStrength() {
+    if (!g_landscapeGlobal) return nullptr;
+    __try {
+        uint8_t* lm = (uint8_t*)*g_landscapeGlobal;
+        return lm ? (float*)(lm + WIND_BLOCK + 12) : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+// Every frame.
+static void WindTick() {
+    float* w = WindStrength();
+    if (!w) return;
+    __try {
+        float now = *w;
+        if (!g_windHasBase || now != g_windWritten) {      // the game set it (or first look)
+            if (g_windHasBase && g_windWritten >= 0.0f) g_windGameWrites++;
+            g_windBase = now; g_windHasBase = true; g_windWritten = -1.0f;
+        }
+        if (g_windLevel == 2) return;
+        float want = g_windBase * g_windLevels[g_windLevel];
+        if (now != want) { *w = want; g_windModWrites++; }
+        g_windWritten = want;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+// Once a second: every 10 s, the block and how often the game wrote it back.
+static void WindLogTick() {
+    static int clock = 0;
+    if (++clock < 10 || !g_landscapeGlobal) return;
+    clock = 0;
+    float* w = WindStrength();
+    if (!w) return;
+    __try {
+        const float* b = w - 3;
+        LogLine("wind: direction %.2f %.2f %.2f, strength %.3f (game %.3f, level %d), effects x%.2f, physics x%.2f, next %.2f %.2f | game rewrote it %d times, mod %d times in 10 s",
+            b[0], b[1], b[2], b[3], g_windBase, g_windLevel + 1, b[4], b[5], b[6], b[7], g_windGameWrites, g_windModWrites);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    g_windGameWrites = g_windModWrites = 0;
+}
+
 // ------------------------------------------------------------ dust devils --
 // The three CStormDebrisSpawner of global/environment_presets.blo. Offsets
 // from CStormDebrisSpawner::SetProperties / UpdatePostSim / HandleEvent
@@ -1078,6 +1138,9 @@ static void SaveSettings() {
     WritePrivateProfileStringA("WastelandStorms", "Preset", g_presets[g_preset].key, g_iniPath);
     WritePrivateProfileStringA("WastelandStorms", "StormType", g_types[g_stormType].key, g_iniPath);
     WritePrivateProfileStringA("WastelandStorms", "DustDevils", g_dustDevils ? "On" : "Off", g_iniPath);
+    char windValue[8];
+    snprintf(windValue, sizeof(windValue), "%d", g_windLevel + 1);
+    WritePrivateProfileStringA("WastelandStorms", "Wind", windValue, g_iniPath);
     for (int i = 0; i < FAC_TOTAL; i++) {
         char key[48], value[8];
         snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
@@ -1107,6 +1170,8 @@ static void LoadSettings() {
     g_devilHotkey = ReadKey("DustDevilsHotkey", "0x76");
     GetPrivateProfileStringA("WastelandStorms", "DustDevils", "On", buf, sizeof(buf), g_iniPath);
     g_dustDevils = _stricmp(buf, "Off") != 0;
+    g_windLevel = GetPrivateProfileIntA("WastelandStorms", "Wind", 3, g_iniPath) - 1;
+    if (g_windLevel < 0 || g_windLevel > 4) g_windLevel = 2;
     for (int i = 0; i < FAC_TOTAL; i++) {
         char key[48];
         snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
@@ -1136,12 +1201,14 @@ static void LoadSettings() {
                 "; Dust devil tuning, also changed in game with Ctrl+Numpad 1-7 (Ctrl+Numpad 0 = the game's own values).\n"
                 "; Levels 1-5 (Size 1-4); the game's own: Wind, Rhythm, Count, Lifetime, Distance = 3, Cooldown = 2,\n"
                 "; Size = 2 (1 small only, 2 all sizes, 3 large and huge, 4 huge only)\n"
+                "; The game's wind (Ctrl+Numpad 8): 1 calm, 2 half, 3 the game's own, 4 twice, 5 four times\n"
                 "; Show the current preset on screen when the game starts (1 = yes, 0 = no)\n"
                 "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
                 g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0);
             fclose(f);
         }
     }
+    LogLine("settings: game wind level %d", g_windLevel + 1);
     LogLine("settings: dust devil levels wind %d, rhythm %d, count %d, lifetime %d, distance %d, cooldown %d, size %d",
         g_factorLevel[0] + 1, g_factorLevel[1] + 1, g_factorLevel[2] + 1, g_factorLevel[3] + 1, g_factorLevel[4] + 1, g_factorLevel[5] + 1, g_factorLevel[6] + 1);
     LogLine("settings: preset %s, storm type %s, dust devils %s, hotkeys 0x%02X / 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key,
@@ -1193,9 +1260,20 @@ static void StepDustFactor(int f) {
 
 static void ResetDustFactors() {
     for (int i = 0; i < FAC_TOTAL; i++) g_factorLevel[i] = g_factors[i].gameLevel;
+    g_windLevel = 2;
     SaveSettings();
-    ShowNotice("Dust devils: game default", "Every setting back to the game's own", 3.0f);
-    LogLine("dust devils: all factors back to the game's own");
+    ShowNotice("Dust devils and wind: game default", "Every setting back to the game's own", 3.0f);
+    LogLine("dust devils and wind: all back to the game's own");
+}
+
+static void StepWind() {
+    if (!g_landscapeGlobal) { ShowNotice("Wasteland Storms: wind", "Not available on this game version", 3.0f); return; }
+    g_windLevel = (g_windLevel + 1) % 5;
+    SaveSettings();
+    char title[64];
+    snprintf(title, sizeof(title), "Wind %d/5", g_windLevel + 1);
+    ShowNotice(title, g_windLevelText[g_windLevel], 3.0f);
+    LogLine("wind: level %d (%s)", g_windLevel + 1, g_windLevelText[g_windLevel]);
 }
 
 static void KeyName(int vk, char* out, int size) {
@@ -1245,9 +1323,10 @@ static void UpdateController_hook(void* thiz, float dt) {
     WeatherTick(dt);
     SchedulerTick(dt);
     TypedStormTick();
+    WindTick();
     static float switchClock = 0.0f;
     switchClock += dt;
-    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); EndlessStormTick(); DustDevilTick(); }
+    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); EndlessStormTick(); DustDevilTick(); WindLogTick(); }
 
     // Startup notice. CPlayer::UpdateController already ticks in the menus
     // (seen live: 7 s after launch) but the weather manager only answers once
@@ -1288,11 +1367,11 @@ static void UpdateController_hook(void* thiz, float dt) {
     g_f7Down = f7;
     // Ctrl+Numpad 0..7 (with NumLock on; Shift+Numpad would arrive as Home,
     // arrows... so Ctrl is the modifier)
-    static bool numDown[8] = {};
+    static bool numDown[9] = {};
     bool ctrl = focus && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < 9; k++) {
         bool down = ctrl && (GetAsyncKeyState(VK_NUMPAD0 + k) & 0x8000) != 0;
-        if (down && !numDown[k]) { if (k == 0) ResetDustFactors(); else StepDustFactor(k - 1); }
+        if (down && !numDown[k]) { if (k == 0) ResetDustFactors(); else if (k == 8) StepWind(); else StepDustFactor(k - 1); }
         numDown[k] = down;
     }
 #if WS_DEV
@@ -1602,6 +1681,13 @@ static void InstallMod(bool ok) {
         LogLine("environment tags: ready (no_storm = 0x%08X)", g_tagNoStorm);
     } else {
         LogLine("environment tags: signatures not found, the startup notice only checks the weather");
+    }
+    if (g_sigs[SIG_WIND].matches == 1) {
+        uintptr_t insn = g_sigs[SIG_WIND].resolved;                    // mov rax,[rip+disp32]
+        g_landscapeGlobal = (void**)(insn + 7 + *(int32_t*)(insn + 3));
+        LogLine("wind: landscape manager pointer at %p", (void*)g_landscapeGlobal);
+    } else {
+        LogLine("wind: signature not found, the wind setting is off");
     }
     LogLine("ready: press the hotkey in game to choose how often storms come");
 }
