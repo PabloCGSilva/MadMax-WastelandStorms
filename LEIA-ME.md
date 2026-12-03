@@ -1,38 +1,96 @@
-# Mad Max – Wasteland Storms (v0.9.2-beta3)
+# Mad Max – Wasteland Storms (v0.9.3-beta1)
 
 No Mad Max as tempestades só aparecem uma vez a cada 2 a 2,5 horas de jogo,
 então a maioria das sessões não tem nenhuma. O **Wasteland Storms** deixa você
-escolher a frequência.
+escolher a frequência e o tipo delas, ou desligá-las; pode manter uma
+tempestade sem fim, e também põe sob o seu controle os redemoinhos (dust
+devils) do deserto e o vento do jogo.
 
-Ele usa o próprio comando de tempestade do jogo, então toda tempestade é de
+Ele usa os próprios comandos de tempestade do jogo, então toda tempestade é de
 verdade: as mesmas tempestades de areia e de raios, os mesmos destroços, o
-mesmo saque no olho da tempestade. O ciclo de tempestades do próprio jogo
-continua funcionando por baixo, intocado.
+mesmo saque no olho da tempestade.
 
 **Esta é uma versão beta.** Faça backup dos seus saves antes de testar.
 
-## Novidades do beta3
+## Novidades da 0.9.3-beta1
 
-* **Funciona na Steam, testado na Steam.** O beta2 esperava o DRM da Steam
-  descriptografar o jogo, mas o código que a versão Steam executa de fato é
-  uma cópia recodificada que a busca do mod não reconhecia. Agora cada função
-  do jogo tem também a forma da Steam, e o mod encontra todas no executável da
-  Steam. Jogado na Steam: a tecla de preset, a mensagem na tela e as próprias
-  tempestades funcionam.
+* **No storms**: desliga todas as tempestades, inclusive as do próprio jogo.
+* **Permanent**: uma tempestade que não acaba.
+* **Tipo de tempestade** (F6): qualquer, só de areia ou só de raios.
+* **Dust devils** (F7 e Ctrl+Numpad): liga/desliga, e quantos, com que
+  frequência, de que tamanho, quanto duram e a que distância aparecem.
+* **O vento do jogo** (Ctrl+Numpad 8): de calmo a quatro vezes mais forte.
+* O preset que se chamava **Off** agora é **Vanilla** (um `Preset=Off`
+  existente continua funcionando).
 
-## Presets
+## Teclas
 
-Aperte **F5** no jogo para alternar entre eles. A escolha aparece na tela e
-fica salva para a próxima vez.
+| Tecla | O que faz |
+|---|---|
+| **F5** | Preset de tempestade (veja abaixo) |
+| **F6** | Tipo: Any storm / Sandstorms / Thunderstorms |
+| **F7** | Dust devils liga / desliga |
+| **Ctrl+Numpad 1–7** | Ajuste dos dust devils (veja abaixo) |
+| **Ctrl+Numpad 8** | O vento do jogo |
+| **Ctrl+Numpad 0** | Dust devils e vento de volta ao do jogo |
+
+Cada escolha aparece na tela e fica salva para a próxima vez. As teclas
+Ctrl+Numpad precisam do NumLock ligado.
+
+## Presets de tempestade (F5)
 
 | Preset | Céu limpo entre tempestades |
 |---|---|
-| **Off** | só as do jogo |
+| **Vanilla** | só as do jogo (a cada 2 a 2,5 horas) |
+| **No storms** | nenhuma, nem as do jogo |
 | **Frequent** | 4 a 9 minutos |
 | **Uncommon** | 10 a 30 minutos |
 | **Random** | 0 a 60 minutos, podem vir uma atrás da outra |
+| **Permanent** | uma tempestade que não acaba |
 
-## Como funciona
+O **No storms** usa o próprio interruptor de tempestades do jogo (o mesmo
+que ele usa enquanto as tempestades estão bloqueadas), então o ciclo do jogo
+também fica parado; uma tempestade em curso se dissipa em uns 30 segundos.
+Trocar para outro preset religa as tempestades do jogo.
+
+O **Permanent** cria uma tempestade e não deixa o timer dela acabar. Dentro
+de uma fortaleza, acampamento ou outro abrigo a tempestade acaba para você,
+como no jogo; quando você sai, outra se forma.
+
+## Tipo de tempestade (F6)
+
+**Any storm** deixa o jogo escolher, como antes. **Sandstorms** ou
+**Thunderstorms** fazem toda tempestade criada pelo mod ser desse tipo. As
+tempestades do próprio jogo continuam escolhendo o tipo sozinhas.
+
+## Dust devils (F7, Ctrl+Numpad 1–7)
+
+Os redemoinhos do deserto vêm de três geradores (pequeno, grande e enorme).
+O jogo só os cria enquanto o vento está forte o bastante, então no jogo
+original eles vêm e vão com o vento. Cada tecla Ctrl+Numpad sobe um nível e,
+depois do máximo, volta ao mínimo; o nível 3 é o do jogo.
+
+| Tecla | Fator | Níveis |
+|---|---|---|
+| Ctrl+Num1 | Vento necessário | muito forte / forte / **jogo** / leve / nenhum |
+| Ctrl+Num2 | Ritmo | muito raro / raro / **jogo** / frequente / muito frequente |
+| Ctrl+Num3 | Quantos ao mesmo tempo | ⅓ / ⅔ / **jogo** / ×2 / ×4 |
+| Ctrl+Num4 | Quanto duram | ¼ / ½ / **jogo** / ×2 / ×4 |
+| Ctrl+Num5 | A que distância | ×0,25 / ×0,5 / **jogo** / ×2 / ×4 |
+| Ctrl+Num6 | Pausa depois de um | nenhuma / **jogo (0–1 s)** / 1–5 s / 5–15 s / 15–30 s |
+| Ctrl+Num7 | Tamanho | só pequenos / **todos** / grandes e enormes / só enormes |
+
+Às vezes o jogo mantém os geradores grandes desligados (por exemplo enquanto
+as tempestades ainda estão bloqueadas no começo da história). Quando você
+muda qualquer um desses fatores, o mod liga os geradores do tamanho escolhido.
+
+## O vento do jogo (Ctrl+Numpad 8)
+
+Calmo / metade / **o do jogo** / dobro / quatro vezes. É o vento que tudo no
+jogo usa: vegetação, poeira e areia, chamas, efeitos e os dust devils. As
+rajadas e mudanças continuam vindo, só mais fracas ou mais fortes.
+
+## Como as tempestades funcionam
 
 * **O intervalo começa quando a tempestade termina de verdade**, não quando
   foi disparada, então elas nunca se sobrepõem. O mod lê o estado do clima do
@@ -47,12 +105,12 @@ fica salva para a próxima vez.
   e meio. Quem dirige para longe rápido o bastante não é alcançado. Se ela não
   chegar em dois minutos, conta como perdida e a próxima é agendada
   normalmente — nunca uma em cima da outra.
-* **O jogo escolhe o tipo** (areia ou raios).
-* **Nenhum arquivo do jogo é alterado** e os saves não são afetados.
+* **Nenhum arquivo do jogo é alterado.** Tudo é feito na memória enquanto o
+  jogo roda.
 
-A mensagem na tela usa a fonte da interface do próprio jogo, lida dos arquivos
-do seu jogo ao iniciar (o mod não distribui nenhum arquivo do jogo). Ela só
-aparece no mundo aberto, nunca dentro de uma fortaleza.
+As mensagens na tela usam a fonte da interface do próprio jogo, lida dos
+arquivos do seu jogo ao iniciar (o mod não distribui nenhum arquivo do jogo).
+Elas só aparecem no mundo aberto, nunca dentro de uma fortaleza.
 
 ## Requisitos
 
@@ -67,21 +125,36 @@ aparece no mundo aberto, nunca dentro de uma fortaleza.
    por exemplo para o Enhanced Convoys).
 2. Copie a pasta `scripts` para a pasta do jogo, ficando
    `<pasta do jogo>\scripts\WastelandStorms.asi` e `WastelandStorms.ini`.
+   Atualizando de uma versão anterior, pode manter o seu
+   `WastelandStorms.ini`: as opções novas começam com os valores do jogo.
 3. Abra o jogo e carregue um save. Quando você estiver ao ar livre, uma
-   mensagem mostra o preset atual.
+   mensagem mostra o preset e o tipo de tempestade.
 
-Para desinstalar, apague `scripts\WastelandStorms.asi` (e o `.ini` / `.log`
-ao lado).
+Para desinstalar, primeiro troque o preset para algo diferente de **No
+storms** (assim as tempestades do jogo voltam a ficar ligadas no seu save),
+depois apague `scripts\WastelandStorms.asi` (e o `.ini` / `.log` ao lado).
 
 ## Configurações
 
-`scripts\WastelandStorms.ini`:
+`scripts\WastelandStorms.ini` (tudo também muda dentro do jogo):
 
 ```ini
 [WastelandStorms]
-Preset=Frequent        ; Off, Frequent, Uncommon ou Random
+Preset=Frequent        ; Vanilla, NoStorms, Frequent, Uncommon, Random ou Permanent
+StormType=Any          ; Any, Sand ou Thunder
+DustDevils=On          ; On ou Off
 Hotkey=0x74            ; tecla que troca o preset (0x74 = F5, 0x75 = F6, ...)
+StormTypeHotkey=0x75   ; tecla que troca o tipo de tempestade
+DustDevilsHotkey=0x76  ; tecla que liga e desliga os dust devils
 StartupNotice=1        ; 0 esconde a mensagem mostrada ao entrar no mundo
+DustDevilWind=3        ; ajuste dos dust devils, níveis 1-5 (Cooldown 1-5, Size 1-4)
+DustDevilRhythm=3
+DustDevilCount=3
+DustDevilLifetime=3
+DustDevilDistance=3
+DustDevilCooldown=2
+DustDevilSize=2
+Wind=3                 ; o vento do jogo: 1 calmo .. 3 o do jogo .. 5 quatro vezes
 ```
 
 ## Compatibilidade
@@ -91,12 +164,13 @@ StartupNotice=1        ; 0 esconde a mensagem mostrada ao entrar no mundo
   do jogo.
 * **GOG** e **Steam**: os dois testados. O mod encontra cada função do jogo
   procurando no executável em execução. Numa versão que ele não conhece, se
-  não achar algo, ele se desliga e avisa — o jogo continua seguro. Por favor
-  avise o resultado, com o `scripts\WastelandStorms.log`.
+  não achar algo, ele se desliga (ou desliga só aquele recurso) e avisa — o
+  jogo continua seguro. Por favor avise o resultado, com o
+  `scripts\WastelandStorms.log`.
 
 ## Limitações conhecidas
 
-* Não dá para escolher o tipo de tempestade; o jogo decide.
+* O tipo de tempestade só vale para as tempestades criadas pelo mod.
 * A tempestade permanente da borda do mundo (Big Nothing) é outra coisa e não
   é afetada.
 

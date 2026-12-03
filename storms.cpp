@@ -16,7 +16,12 @@
 //  - A small scheduler counts the gap from the real end of a storm, in game
 //    time, under clear sky only.
 //  - "No storms" uses the game's own switch, sandstorm.disable / .enable,
-//    which also holds back the game's natural storm cycle.
+//    which also holds back the game's natural storm cycle; "Permanent" keeps
+//    the storm location's own 300 s timer topped up.
+//  - The storm type is raised with the graph's own sandstorm.load or
+//    thunderstorm.load; the dust devils are the three CStormDebrisSpawner of
+//    environment_presets.blo, tuned in memory; the wind is the landscape
+//    manager's wind block, scaled right after the game updates it.
 
 #include <windows.h>
 #include <cstdio>
@@ -27,8 +32,8 @@
 #include "MinHook.h"
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
-#define WS_DEV 1
-#define WS_VERSION "0.9.3-test6"
+#define WS_DEV 0
+#define WS_VERSION "0.9.3-beta1"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -1174,7 +1179,7 @@ static void DustDevilTick() {
         }
     }
     // the clock grows only while the wind is strong enough for that spawner
-    if (logWind && windText[0] && g_dustDevils) LogLine("dust devils: wind clock %s", windText);
+    if (WS_DEV && logWind && windText[0] && g_dustDevils) LogLine("dust devils: wind clock %s", windText);
 }
 
 // ------------------------------------------------------------- settings --
@@ -1251,13 +1256,28 @@ static void LoadSettings() {
                 "StormTypeHotkey=0x%02X\n"
                 "; Key that switches the dust devils on and off\n"
                 "DustDevilsHotkey=0x%02X\n"
-                "; Dust devil tuning, also changed in game with Ctrl+Numpad 1-7 (Ctrl+Numpad 0 = the game's own values).\n"
-                "; Levels 1-5 (Size 1-4); the game's own: Wind, Rhythm, Count, Lifetime, Distance = 3, Cooldown = 2,\n"
-                "; Size = 2 (1 small only, 2 all sizes, 3 large and huge, 4 huge only)\n"
-                "; The game's wind (Ctrl+Numpad 8): 1 calm, 2 half, 3 the game's own, 4 twice, 5 four times\n"
                 "; Show the current preset on screen when the game starts (1 = yes, 0 = no)\n"
-                "StartupNotice=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
-                g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0);
+                "StartupNotice=%d\n"
+                "; Dust devil tuning, also changed in game with Ctrl+Numpad 1-7 (Ctrl+Numpad 0 = all back to the game's own).\n"
+                "; Levels 1-5, the game's own in brackets. Wind they need (Ctrl+Num1): 1 very strong .. [3] .. 5 even none\n"
+                "DustDevilWind=%d\n"
+                "; Rhythm (Ctrl+Num2): 1 very rare .. [3] .. 5 very often\n"
+                "DustDevilRhythm=%d\n"
+                "; How many at once (Ctrl+Num3): 1 a third .. [3] .. 5 four times as many\n"
+                "DustDevilCount=%d\n"
+                "; How long they last (Ctrl+Num4): 1 a quarter .. [3] .. 5 four times as long\n"
+                "DustDevilLifetime=%d\n"
+                "; How far away (Ctrl+Num5): 1 very close .. [3] .. 5 very far\n"
+                "DustDevilDistance=%d\n"
+                "; Pause after one (Ctrl+Num6): 1 none, [2] 0-1 s, 3 1-5 s, 4 5-15 s, 5 15-30 s\n"
+                "DustDevilCooldown=%d\n"
+                "; Size (Ctrl+Num7): 1 small only, [2] all sizes, 3 large and huge, 4 huge only\n"
+                "DustDevilSize=%d\n"
+                "; The game's wind (Ctrl+Num8): 1 calm, 2 half, [3] the game's own, 4 twice, 5 four times\n"
+                "Wind=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
+                g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0,
+                g_factorLevel[FAC_WIND] + 1, g_factorLevel[FAC_RHYTHM] + 1, g_factorLevel[FAC_COUNT] + 1, g_factorLevel[FAC_LIFETIME] + 1,
+                g_factorLevel[FAC_DISTANCE] + 1, g_factorLevel[FAC_COOLDOWN] + 1, g_factorLevel[FAC_SIZE] + 1, g_windLevel + 1);
             fclose(f);
         }
     }
@@ -1379,7 +1399,7 @@ static void UpdateController_hook(void* thiz, float dt) {
     WindTick();
     static float switchClock = 0.0f;
     switchClock += dt;
-    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); EndlessStormTick(); DustDevilTick(); WindLogTick(); }
+    if (switchClock >= 1.0f) { switchClock = 0.0f; GameSwitchTick(); EndlessStormTick(); DustDevilTick(); if (WS_DEV) WindLogTick(); }
 
     // Startup notice. CPlayer::UpdateController already ticks in the menus
     // (seen live: 7 s after launch) but the weather manager only answers once
