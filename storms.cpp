@@ -22,6 +22,9 @@
 //    thunderstorm.load; the dust devils are the three CStormDebrisSpawner of
 //    environment_presets.blo, tuned in memory; the wind is the landscape
 //    manager's wind block, scaled right after the game updates it.
+//  - The time of day goes through the weather manager's own
+//    SetCurrentTimeOfDay (what the missions' SetTimeOfDay node ends in); the
+//    clock speed is the factor the game passes to its SetFps, scaled.
 
 #include <windows.h>
 #include <cstdio>
@@ -32,8 +35,8 @@
 #include "MinHook.h"
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
-#define WS_DEV 0
-#define WS_VERSION "0.9.3-beta1"
+#define WS_DEV 1
+#define WS_VERSION "0.9.4-time1"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -91,8 +94,11 @@ static GameSignature g_sigs[] = {
     { "CNodeActivationTagCallback::Register (environment manager pointer)", "F3 0F 11 11 4C 8B C1 48 8B 0D ?? ?? ?? ?? 44 8B CA 48 8D 15 ?? ?? ?? ??", false, 0, 0, false },
     { "CLandscapeManager::UpdateEnvironmentPresets", "40 53 48 83 EC 30 48 8B D9 48 83 C1 78 0F 29 74 24 20 0F 28 F1 E8 ?? ?? ?? ?? 48 8D 8B C8 62 01 00", false, 0, 0, false },
     { "CGameModule::GetWindVelocityPhysics (landscape manager pointer)", "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 8B D9 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34", false, 0, 0, false },
+    { "CEnvironmentPresetTimeOfDayManager::SetFps", "48 89 5C 24 18 57 48 83 EC 50 0F 29 74 24 40 0F 57 F6 0F 29 7C 24 30 F3 0F 10 3D ?? ?? ?? ?? 48 8B D9", false, 0, 0, false },
+    { "CEnvironmentPresetTimeOfDayManager::SetCurrentTimeOfDay", "40 53 48 83 EC 60 83 B9 48 05 00 00 03 0F 29 74 24 50 48 8B D9 0F 28 F1 0F 85", false, 0, 0, false },
 };
-enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_ENVUPDATE, SIG_WIND, SIG_COUNT };
+enum { SIG_UPDATECONTROLLER = 0, SIG_SENDMSG, SIG_FINDOPTIONAL, SIG_TOD_RENDER, SIG_GUIPUSH, SIG_LOCRAW, SIG_TAGREGISTER, SIG_ENVUPDATE, SIG_WIND,
+    SIG_SETFPS, SIG_SETTOD, SIG_COUNT };
 
 // The Steam build (exe timestamp 0x5628A448) runs its code from the
 // protector's .xpdata section, re-encoded: register-to-register instructions
@@ -113,6 +119,8 @@ static const char* g_steamPatterns[] = {
     "F3 0F 11 11 49 89 C8 48 8B 0D ?? ?? ?? ?? 41 89 D1 48 8D 15 ?? ?? ?? ??",
     "53 48 83 EC 30 48 89 CB 48 83 C1 78 0F 29 74 24 20 0F 28 F1 E8 ?? ?? ?? ?? 48 8D 8B C8 62 01 00",
     "48 8B 05 ?? ?? ?? ?? 4C 8D 44 24 60 48 89 CB 0F 10 88 8C 69 01 00 0F 10 80 7C 69 01 00 0F 29 44 24 20 0F 29 4C 24 30 0F 10 80 9C 69 01 00 0F 10 88 AC 69 01 00 F3 0F 10 54 24 34",
+    "48 89 5C 24 18 57 48 83 EC 50 0F 29 74 24 40 0F 57 F6 0F 29 7C 24 30 F3 0F 10 3D ?? ?? ?? ?? 48 89 CB",
+    "53 48 83 EC 60 83 B9 48 05 00 00 03 0F 29 74 24 50 48 89 CB 0F 28 F1 0F 85",
 };
 static_assert(sizeof(g_steamPatterns) / sizeof(g_steamPatterns[0]) == SIG_COUNT, "one Steam form per signature");
 static bool g_sigSteamForm[SIG_COUNT];
@@ -506,9 +514,11 @@ static const uint64_t TIME_OF_DAY_MANAGER_OBJECT_ID = 4080819380ull;
 static const int STORM_INDEX_OFF = 0x270, STORM_STATE_BASE = 0x278, STORM_STATE_STRIDE = 0x48, STORM_SLOTS = 8;
 
 static void* volatile g_timeOfDayMgr = nullptr;
+static void TimeOfDayTick(void* mgr, float dt);
 static void (*TodInternalUpdateRender_orig)(void* self, float dt) = nullptr;
 static void TodInternalUpdateRender_hook(void* self, float dt) {
     g_timeOfDayMgr = self;
+    TimeOfDayTick(self, dt);
     TodInternalUpdateRender_orig(self, dt);
 }
 
@@ -987,6 +997,96 @@ static void WindLogTick() {
     g_windGameWrites = g_windModWrites = g_envUpdates = g_envWindChanges = 0;
 }
 
+// ------------------------------------------------------------ time of day --
+// CEnvironmentPresetTimeOfDayManager (the weather manager above) plays the day
+// as sequences; the hour (+0x564, 0..24) is read back from the day cycle's
+// playhead. SetCurrentTimeOfDay(hour) moves every sequence there: it is where
+// the missions' SetTimeOfDay graph node ends (CWorldTime::SetTimeOfDay ->
+// SetTOD callback). SetFps(factor) sets the sequences' speed to frames /
+// (day length +0x540 in real minutes * 60) * factor; the game calls it with 1
+// after every weather change and with its fade speed in one event. The day
+// length goes into the save, so the mod leaves it alone and scales the factor
+// instead: 0 holds the clock. Timelapses move the hour themselves (+0x578 on)
+// and are left alone. Offsets the same in the Steam dump.
+static const int TOD_HOUR = 0x564, TOD_DAY_MINUTES = 0x540, TOD_TIMELAPSE = 0x578;
+static const int TIME_HOURS = 7;
+static const float g_timeHours[TIME_HOURS] = { 6.0f, 9.0f, 12.0f, 15.0f, 18.0f, 21.0f, 0.0f };
+static const char* g_timeHourText[TIME_HOURS] = { "06:00, dawn", "09:00, morning", "12:00, noon", "15:00, afternoon",
+    "18:00, sunset", "21:00, evening", "00:00, midnight" };
+static const int CLOCK_LEVELS = 6, CLOCK_GAME_LEVEL = 2;
+static const float g_clockSpeeds[CLOCK_LEVELS] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f, 10.0f };
+static const char* g_clockText[CLOCK_LEVELS] = { "A quarter of the game's speed", "Half the game's speed", "Game default",
+    "Twice as fast", "Four times as fast", "Ten times as fast" };
+static int g_timeChoice = 0;              // 0 = the game's clock, 1..TIME_HOURS = that hour, held
+static int g_clockLevel = CLOCK_GAME_LEVEL;
+
+typedef void (*SetFpsFn)(void* mgr, float factor);
+typedef void (*SetTimeOfDayFn)(void* mgr, float hour);
+static SetFpsFn SetFps_orig = nullptr;
+static SetTimeOfDayFn SetCurrentTimeOfDay = nullptr;
+static float g_gameFpsFactor = 1.0f;      // the last factor the game asked for
+static volatile bool g_timeFpsDirty = false, g_timeHourDirty = false;
+static void* g_timeMgrSeen = nullptr;
+static int g_timeWorldSeen = -1;
+static float g_timeWorldWait = -1.0f;     // seconds left before a new world gets the held hour
+static int g_gameFpsCalls = 0;
+
+static float ClockFactor() { return g_timeChoice ? 0.0f : g_clockSpeeds[g_clockLevel]; }
+static bool TimeAvailable() { return SetFps_orig != nullptr; }
+
+static void SetFps_hook(void* mgr, float factor) {
+    g_gameFpsFactor = factor;
+    if (WS_DEV && g_gameFpsCalls < 40) LogLine("time: the game set the clock factor %.3f (mod x%.2f)", factor, ClockFactor());
+    g_gameFpsCalls++;
+    SetFps_orig(mgr, factor * ClockFactor());
+}
+
+static float ReadHour(void* mgr) {
+    __try { return *(float*)((uint8_t*)mgr + TOD_HOUR); } __except (EXCEPTION_EXECUTE_HANDLER) { return -1.0f; }
+}
+
+// From the manager's own per-frame update, before it runs.
+static void TimeOfDayTick(void* mgr, float dt) {
+    if (!TimeAvailable()) return;
+    if (mgr != g_timeMgrSeen || g_worldLoads != g_timeWorldSeen) {
+        g_timeMgrSeen = mgr; g_timeWorldSeen = g_worldLoads;
+        g_timeWorldWait = 3.0f;
+        __try {
+            LogLine("time: weather manager %p, hour %.2f, day length %.1f real minutes, timelapse %s", mgr, ReadHour(mgr),
+                *(float*)((uint8_t*)mgr + TOD_DAY_MINUTES), *((uint8_t*)mgr + TOD_TIMELAPSE) ? "on" : "off");
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    if (g_timeWorldWait > 0.0f) {
+        g_timeWorldWait -= dt;
+        if (g_timeWorldWait > 0.0f) return;
+        g_timeFpsDirty = true;
+        if (g_timeChoice) g_timeHourDirty = true;
+    }
+    if (g_timeFpsDirty) {
+        g_timeFpsDirty = false;
+        SetFps_orig(mgr, g_gameFpsFactor * ClockFactor());
+        LogLine("time: clock factor %.3f x %.2f, hour %.2f", g_gameFpsFactor, ClockFactor(), ReadHour(mgr));
+    }
+    if (g_timeHourDirty && g_timeChoice && SetCurrentTimeOfDay) {
+        bool timelapse = true;
+        __try { timelapse = *((uint8_t*)mgr + TOD_TIMELAPSE) != 0; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (timelapse) return;                      // the game is moving the hour itself; try again next frame
+        g_timeHourDirty = false;
+        float before = ReadHour(mgr), want = g_timeHours[g_timeChoice - 1];
+        SetCurrentTimeOfDay(mgr, want);
+        LogLine("time: hour %.2f -> %.2f (asked %.2f), clock held", before, ReadHour(mgr), want);
+    }
+#if WS_DEV
+    static float logClock = 0.0f;
+    logClock += dt;
+    if (logClock >= 30.0f) {
+        logClock = 0.0f;
+        LogLine("time: hour %.3f, choice %d, clock level %d, game factor %.3f (%d game calls)", ReadHour(mgr), g_timeChoice, g_clockLevel + 1,
+            g_gameFpsFactor, g_gameFpsCalls);
+    }
+#endif
+}
+
 // ------------------------------------------------------------ dust devils --
 // The three CStormDebrisSpawner of global/environment_presets.blo. Offsets
 // from CStormDebrisSpawner::SetProperties / UpdatePostSim / HandleEvent
@@ -1190,7 +1290,13 @@ void Notice_Show(const char* title, const char* detail, int milliseconds);
 static int g_hotkey = VK_F5;
 static int g_typeHotkey = VK_F6;
 static int g_devilHotkey = VK_F7;
+static int g_timeHotkey = VK_F8;
 static bool g_startupNotice = true;
+
+static const char* TimeChoiceKey(int choice) {
+    static const char* keys[TIME_HOURS + 1] = { "Game", "6", "9", "12", "15", "18", "21", "0" };
+    return keys[choice];
+}
 
 static void SaveSettings() {
     WritePrivateProfileStringA("WastelandStorms", "Preset", g_presets[g_preset].key, g_iniPath);
@@ -1199,6 +1305,9 @@ static void SaveSettings() {
     char windValue[8];
     snprintf(windValue, sizeof(windValue), "%d", g_windLevel + 1);
     WritePrivateProfileStringA("WastelandStorms", "Wind", windValue, g_iniPath);
+    WritePrivateProfileStringA("WastelandStorms", "TimeOfDay", TimeChoiceKey(g_timeChoice), g_iniPath);
+    snprintf(windValue, sizeof(windValue), "%d", g_clockLevel + 1);
+    WritePrivateProfileStringA("WastelandStorms", "ClockSpeed", windValue, g_iniPath);
     for (int i = 0; i < FAC_TOTAL; i++) {
         char key[48], value[8];
         snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
@@ -1230,6 +1339,12 @@ static void LoadSettings() {
     g_dustDevils = _stricmp(buf, "Off") != 0;
     g_windLevel = GetPrivateProfileIntA("WastelandStorms", "Wind", 3, g_iniPath) - 1;
     if (g_windLevel < 0 || g_windLevel > 4) g_windLevel = 2;
+    g_timeHotkey = ReadKey("TimeHotkey", "0x77");
+    GetPrivateProfileStringA("WastelandStorms", "TimeOfDay", "Game", buf, sizeof(buf), g_iniPath);
+    for (int i = 0; i <= TIME_HOURS; i++)
+        if (_stricmp(buf, TimeChoiceKey(i)) == 0) g_timeChoice = i;
+    g_clockLevel = GetPrivateProfileIntA("WastelandStorms", "ClockSpeed", CLOCK_GAME_LEVEL + 1, g_iniPath) - 1;
+    if (g_clockLevel < 0 || g_clockLevel >= CLOCK_LEVELS) g_clockLevel = CLOCK_GAME_LEVEL;
     for (int i = 0; i < FAC_TOTAL; i++) {
         char key[48];
         snprintf(key, sizeof(key), "DustDevil%s", g_factors[i].key);
@@ -1274,14 +1389,22 @@ static void LoadSettings() {
                 "; Size (Ctrl+Num7): 1 small only, [2] all sizes, 3 large and huge, 4 huge only\n"
                 "DustDevilSize=%d\n"
                 "; The game's wind (Ctrl+Num8): 1 calm, 2 half, [3] the game's own, 4 twice, 5 four times\n"
-                "Wind=%d\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
+                "Wind=%d\n"
+                "; Time of day (F8): Game (the game's own clock) or an hour the clock is held at: 6, 9, 12, 15, 18, 21 or 0\n"
+                "TimeOfDay=%s\n"
+                "; Clock speed while the game's clock runs (Ctrl+Num9): 1 a quarter, 2 half, [3] the game's own, 4 twice, 5 four times, 6 ten times\n"
+                "ClockSpeed=%d\n"
+                "; Key that cycles the time of day\n"
+                "TimeHotkey=0x%02X\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
                 g_hotkey, g_typeHotkey, g_devilHotkey, g_startupNotice ? 1 : 0,
                 g_factorLevel[FAC_WIND] + 1, g_factorLevel[FAC_RHYTHM] + 1, g_factorLevel[FAC_COUNT] + 1, g_factorLevel[FAC_LIFETIME] + 1,
-                g_factorLevel[FAC_DISTANCE] + 1, g_factorLevel[FAC_COOLDOWN] + 1, g_factorLevel[FAC_SIZE] + 1, g_windLevel + 1);
+                g_factorLevel[FAC_DISTANCE] + 1, g_factorLevel[FAC_COOLDOWN] + 1, g_factorLevel[FAC_SIZE] + 1, g_windLevel + 1,
+                TimeChoiceKey(g_timeChoice), g_clockLevel + 1, g_timeHotkey);
             fclose(f);
         }
     }
     LogLine("settings: game wind level %d", g_windLevel + 1);
+    LogLine("settings: time of day %s, clock speed level %d, time hotkey 0x%02X", TimeChoiceKey(g_timeChoice), g_clockLevel + 1, g_timeHotkey);
     LogLine("settings: dust devil levels wind %d, rhythm %d, count %d, lifetime %d, distance %d, cooldown %d, size %d",
         g_factorLevel[0] + 1, g_factorLevel[1] + 1, g_factorLevel[2] + 1, g_factorLevel[3] + 1, g_factorLevel[4] + 1, g_factorLevel[5] + 1, g_factorLevel[6] + 1);
     LogLine("settings: preset %s, storm type %s, dust devils %s, hotkeys 0x%02X / 0x%02X / 0x%02X, startup notice %s", g_presets[g_preset].key,
@@ -1334,9 +1457,40 @@ static void StepDustFactor(int f) {
 static void ResetDustFactors() {
     for (int i = 0; i < FAC_TOTAL; i++) g_factorLevel[i] = g_factors[i].gameLevel;
     g_windLevel = 2;
+    if (g_clockLevel != CLOCK_GAME_LEVEL) { g_clockLevel = CLOCK_GAME_LEVEL; g_timeFpsDirty = true; }
     SaveSettings();
-    ShowNotice("Dust devils and wind: game default", "Every setting back to the game's own", 3.0f);
-    LogLine("dust devils and wind: all back to the game's own");
+    ShowNotice("Dust devils, wind and clock: game default", "Every setting back to the game's own", 3.0f);
+    LogLine("dust devils, wind and clock speed: all back to the game's own");
+}
+
+static void CycleTimeOfDay() {
+    if (!TimeAvailable()) { ShowNotice("Wasteland Storms: time of day", "Not available on this game version", 3.0f); return; }
+    g_timeChoice = (g_timeChoice + 1) % (TIME_HOURS + 1);
+    if (g_timeChoice && !SetCurrentTimeOfDay) g_timeChoice = 0;     // only holding the clock is possible
+    g_timeFpsDirty = true;
+    g_timeHourDirty = g_timeChoice != 0;
+    SaveSettings();
+    if (g_timeChoice) {
+        char title[64];
+        snprintf(title, sizeof(title), "Time of day: %s", g_timeHourText[g_timeChoice - 1]);
+        ShowNotice(title, "The clock is held at this hour", 3.0f);
+    } else {
+        char detail[96];
+        snprintf(detail, sizeof(detail), "The clock runs again: %s (Ctrl+Numpad 9)", g_clockText[g_clockLevel]);
+        ShowNotice("Time of day: the game's clock", detail, 3.0f);
+    }
+    LogLine("time: choice %s", TimeChoiceKey(g_timeChoice));
+}
+
+static void StepClockSpeed() {
+    if (!TimeAvailable()) { ShowNotice("Wasteland Storms: clock speed", "Not available on this game version", 3.0f); return; }
+    g_clockLevel = (g_clockLevel + 1) % CLOCK_LEVELS;
+    g_timeFpsDirty = true;
+    SaveSettings();
+    char title[64];
+    snprintf(title, sizeof(title), "Clock speed %d/%d", g_clockLevel + 1, CLOCK_LEVELS);
+    ShowNotice(title, g_timeChoice ? "Applies when the time of day is back to the game's clock (F8)" : g_clockText[g_clockLevel], 3.0f);
+    LogLine("time: clock speed level %d (%s)", g_clockLevel + 1, g_clockText[g_clockLevel]);
 }
 
 static void StepWind() {
@@ -1371,7 +1525,7 @@ static void CyclePreset() {
 }
 
 // -------------------------------------------------------------- frame hook --
-static bool g_f5Down = false, g_f6Down = false, g_f7Down = false;
+static bool g_f5Down = false, g_f6Down = false, g_f7Down = false, g_f8Down = false;
 #if WS_DEV
 static bool g_f11Down = false, g_f12Down = false;
 #endif
@@ -1438,13 +1592,18 @@ static void UpdateController_hook(void* thiz, float dt) {
     bool f7 = focus && (GetAsyncKeyState(g_devilHotkey) & 0x8000) != 0;
     if (f7 && !g_f7Down) ToggleDustDevils();
     g_f7Down = f7;
-    // Ctrl+Numpad 0..7 (with NumLock on; Shift+Numpad would arrive as Home,
+    bool f8 = focus && (GetAsyncKeyState(g_timeHotkey) & 0x8000) != 0;
+    if (f8 && !g_f8Down) CycleTimeOfDay();
+    g_f8Down = f8;
+    // Ctrl+Numpad 0..9 (with NumLock on; Shift+Numpad would arrive as Home,
     // arrows... so Ctrl is the modifier)
-    static bool numDown[9] = {};
+    static bool numDown[10] = {};
     bool ctrl = focus && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-    for (int k = 0; k < 9; k++) {
+    for (int k = 0; k < 10; k++) {
         bool down = ctrl && (GetAsyncKeyState(VK_NUMPAD0 + k) & 0x8000) != 0;
-        if (down && !numDown[k]) { if (k == 0) ResetDustFactors(); else if (k == 8) StepWind(); else StepDustFactor(k - 1); }
+        if (down && !numDown[k]) {
+            if (k == 0) ResetDustFactors(); else if (k == 8) StepWind(); else if (k == 9) StepClockSpeed(); else StepDustFactor(k - 1);
+        }
         numDown[k] = down;
     }
 #if WS_DEV
@@ -1764,6 +1923,13 @@ static void InstallMod(bool ok) {
             : "signature not found, the wind is set from the player's update");
     } else {
         LogLine("wind: signature not found, the wind setting is off");
+    }
+    if (g_sigs[SIG_SETFPS].matches == 1 && g_sigs[SIG_TOD_RENDER].matches == 1) {
+        if (g_sigs[SIG_SETTOD].matches == 1) SetCurrentTimeOfDay = (SetTimeOfDayFn)g_sigs[SIG_SETTOD].resolved;
+        LogLine("time: clock hook: %s; set hour %s", InstallHook(g_sigs[SIG_SETFPS].resolved, (LPVOID)SetFps_hook, (LPVOID*)&SetFps_orig),
+            SetCurrentTimeOfDay ? "found" : "NOT found (the hour can only be held, not chosen)");
+    } else {
+        LogLine("time: signatures not found, the time of day setting is off");
     }
     LogLine("ready: press the hotkey in game to choose how often storms come");
 }
