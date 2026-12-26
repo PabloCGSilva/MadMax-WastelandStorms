@@ -36,7 +36,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.4-time1"
+#define WS_VERSION "0.9.4-time2"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -1006,8 +1006,11 @@ static void WindLogTick() {
 // (day length +0x540 in real minutes * 60) * factor; the game calls it with 1
 // after every weather change and with its fade speed in one event. The day
 // length goes into the save, so the mod leaves it alone and scales the factor
-// instead: 0 holds the clock. Timelapses move the hour themselves (+0x578 on)
-// and are left alone. Offsets the same in the Steam dump.
+// instead. A factor of 0 does not hold it: the sequence's fps setter
+// (0x140560E50) turns fps <= 0 into 30 fps, which runs the day at about 2.5
+// hours a second. A held hour uses a tiny factor instead (one game hour every
+// ~35 real days). Timelapses move the hour themselves (+0x578 on) and are
+// left alone. Offsets the same in the Steam dump.
 static const int TOD_HOUR = 0x564, TOD_DAY_MINUTES = 0x540, TOD_TIMELAPSE = 0x578;
 static const int TIME_HOURS = 7;
 static const float g_timeHours[TIME_HOURS] = { 6.0f, 9.0f, 12.0f, 15.0f, 18.0f, 21.0f, 0.0f };
@@ -1031,7 +1034,9 @@ static int g_timeWorldSeen = -1;
 static float g_timeWorldWait = -1.0f;     // seconds left before a new world gets the held hour
 static int g_gameFpsCalls = 0;
 
-static float ClockFactor() { return g_timeChoice ? 0.0f : g_clockSpeeds[g_clockLevel]; }
+static const float CLOCK_HOLD_FACTOR = 1e-4f;   // must stay > 0, see above
+static float g_timeVerify = -1.0f;        // seconds left before the hour is logged again after a change
+static float ClockFactor() { return g_timeChoice ? CLOCK_HOLD_FACTOR : g_clockSpeeds[g_clockLevel]; }
 static bool TimeAvailable() { return SetFps_orig != nullptr; }
 
 static void SetFps_hook(void* mgr, float factor) {
@@ -1065,7 +1070,7 @@ static void TimeOfDayTick(void* mgr, float dt) {
     if (g_timeFpsDirty) {
         g_timeFpsDirty = false;
         SetFps_orig(mgr, g_gameFpsFactor * ClockFactor());
-        LogLine("time: clock factor %.3f x %.2f, hour %.2f", g_gameFpsFactor, ClockFactor(), ReadHour(mgr));
+        LogLine("time: clock factor %.3f x %g, hour %.2f", g_gameFpsFactor, ClockFactor(), ReadHour(mgr));
     }
     if (g_timeHourDirty && g_timeChoice && SetCurrentTimeOfDay) {
         bool timelapse = true;
@@ -1075,6 +1080,11 @@ static void TimeOfDayTick(void* mgr, float dt) {
         float before = ReadHour(mgr), want = g_timeHours[g_timeChoice - 1];
         SetCurrentTimeOfDay(mgr, want);
         LogLine("time: hour %.2f -> %.2f (asked %.2f), clock held", before, ReadHour(mgr), want);
+        g_timeVerify = 2.0f;
+    }
+    if (g_timeVerify > 0.0f) {
+        g_timeVerify -= dt;
+        if (g_timeVerify <= 0.0f) LogLine("time: hour %.3f two seconds later (choice %d)", ReadHour(mgr), g_timeChoice);
     }
 #if WS_DEV
     static float logClock = 0.0f;
