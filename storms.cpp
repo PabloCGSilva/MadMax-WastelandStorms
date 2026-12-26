@@ -36,7 +36,7 @@
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
 #define WS_DEV 1
-#define WS_VERSION "0.9.4-time2"
+#define WS_VERSION "0.9.4-time3"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -1495,12 +1495,16 @@ static void CycleTimeOfDay() {
 static void StepClockSpeed() {
     if (!TimeAvailable()) { ShowNotice("Wasteland Storms: clock speed", "Not available on this game version", 3.0f); return; }
     g_clockLevel = (g_clockLevel + 1) % CLOCK_LEVELS;
+    bool released = g_timeChoice != 0;   // a held hour: the clock runs on from it at the new speed
+    g_timeChoice = 0;
+    g_timeHourDirty = false;
     g_timeFpsDirty = true;
     SaveSettings();
-    char title[64];
+    char title[64], detail[96];
     snprintf(title, sizeof(title), "Clock speed %d/%d", g_clockLevel + 1, CLOCK_LEVELS);
-    ShowNotice(title, g_timeChoice ? "Applies when the time of day is back to the game's clock (F8)" : g_clockText[g_clockLevel], 3.0f);
-    LogLine("time: clock speed level %d (%s)", g_clockLevel + 1, g_clockText[g_clockLevel]);
+    snprintf(detail, sizeof(detail), released ? "%s, from the hour you held" : "%s", g_clockText[g_clockLevel]);
+    ShowNotice(title, detail, 3.0f);
+    LogLine("time: clock speed level %d (%s)%s", g_clockLevel + 1, g_clockText[g_clockLevel], released ? ", held hour released" : "");
 }
 
 static void StepWind() {
