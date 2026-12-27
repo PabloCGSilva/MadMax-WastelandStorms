@@ -1,16 +1,24 @@
-# Mad Max – Wasteland Storms (v0.9.3-beta1)
+# Mad Max – Wasteland Storms (v0.9.4-beta1)
 
 No Mad Max as tempestades só aparecem uma vez a cada 2 a 2,5 horas de jogo,
 então a maioria das sessões não tem nenhuma. O **Wasteland Storms** deixa você
 escolher a frequência e o tipo delas, ou desligá-las; pode manter uma
 tempestade sem fim, e também põe sob o seu controle os redemoinhos (dust
-devils) do deserto e o vento do jogo.
+devils) do deserto, o vento do jogo e a hora do dia.
 
 Ele usa os próprios comandos de tempestade do jogo, então toda tempestade é de
 verdade: as mesmas tempestades de areia e de raios, os mesmos destroços, o
 mesmo saque no olho da tempestade.
 
 **Esta é uma versão beta.** Faça backup dos seus saves antes de testar.
+
+## Novidades da 0.9.4-beta1
+
+* **Hora do dia** (F8): trava o relógio às 06:00, 09:00, 12:00, 15:00, 18:00,
+  21:00 ou meia-noite, ou deixa por conta do jogo.
+* **Velocidade do relógio** (Ctrl+Numpad 9): de um quarto da velocidade do
+  jogo a dez vezes mais rápido. Com uma hora travada, solta o relógio a partir
+  dela.
 
 ## Novidades da 0.9.3-beta1
 
@@ -32,7 +40,9 @@ mesmo saque no olho da tempestade.
 | **F7** | Dust devils liga / desliga |
 | **Ctrl+Numpad 1–7** | Ajuste dos dust devils (veja abaixo) |
 | **Ctrl+Numpad 8** | O vento do jogo |
-| **Ctrl+Numpad 0** | Dust devils e vento de volta ao do jogo |
+| **F8** | Hora do dia: o relógio do jogo / uma hora travada |
+| **Ctrl+Numpad 9** | Velocidade do relógio |
+| **Ctrl+Numpad 0** | Dust devils, vento e velocidade do relógio de volta ao do jogo |
 
 Cada escolha aparece na tela e fica salva para a próxima vez. As teclas
 Ctrl+Numpad precisam do NumLock ligado.
@@ -89,6 +99,27 @@ muda qualquer um desses fatores, o mod liga os geradores do tamanho escolhido.
 Calmo / metade / **o do jogo** / dobro / quatro vezes. É o vento que tudo no
 jogo usa: vegetação, poeira e areia, chamas, efeitos e os dust devils. As
 rajadas e mudanças continuam vindo, só mais fracas ou mais fortes.
+
+## Hora do dia (F8) e velocidade do relógio (Ctrl+Numpad 9)
+
+O **F8** passa por **o relógio do jogo**, depois 06:00 (amanhecer), 09:00,
+12:00, 15:00, 18:00 (pôr do sol), 21:00 e 00:00. Numa hora, o céu vai para
+ela na hora e o relógio fica parado até você escolher de novo; a escolha
+continua depois de salvar e carregar. Bom para fotos: à noite não há luz
+para fotografar um carro.
+
+O **Ctrl+Numpad 9** escolhe a velocidade do relógio do jogo: um quarto,
+metade, **a do jogo** (um dia inteiro em 2 horas reais), o dobro, quatro ou
+dez vezes mais rápido. Apertado com uma hora travada, solta o relógio a
+partir dela, já na velocidade nova.
+
+O mod muda a hora do mesmo jeito que as missões e nunca altera a duração do
+dia guardada no save, então ao desinstalar o relógio do jogo volta ao normal.
+Uma missão que define a própria hora continua fazendo isso; a hora travada
+volta quando você aperta F8 ou carrega o mundo de novo.
+
+O sol do jogo nunca fica a pino: mesmo ao meio-dia ele está a 43° do
+horizonte, então fica atrás ou ao lado do Max, não sobre ele.
 
 ## Como as tempestades funcionam
 
@@ -155,6 +186,9 @@ DustDevilDistance=3
 DustDevilCooldown=2
 DustDevilSize=2
 Wind=3                 ; o vento do jogo: 1 calmo .. 3 o do jogo .. 5 quatro vezes
+TimeOfDay=Game         ; Game, ou a hora travada: 6, 9, 12, 15, 18, 21 ou 0
+ClockSpeed=3           ; 1 um quarto, 2 metade, 3 a do jogo, 4 o dobro, 5 quatro vezes, 6 dez vezes
+TimeHotkey=0x77        ; tecla que troca a hora do dia (0x77 = F8)
 ```
 
 ## Compatibilidade
@@ -173,6 +207,7 @@ Wind=3                 ; o vento do jogo: 1 calmo .. 3 o do jogo .. 5 quatro vez
 * O tipo de tempestade só vale para as tempestades criadas pelo mod.
 * A tempestade permanente da borda do mundo (Big Nothing) é outra coisa e não
   é afetada.
+* A altura do sol não muda: o céu do jogo usa a mesma em todos os climas.
 
 ## Problemas
 

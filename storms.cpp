@@ -35,8 +35,8 @@
 #include "MinHook.h"
 
 // 1 while developing (F11 = one storm now, extra log lines). Release: 0.
-#define WS_DEV 1
-#define WS_VERSION "0.9.4-time3"
+#define WS_DEV 0
+#define WS_VERSION "0.9.4-beta1"
 
 // ---------------------------------------------------------------- logging --
 static char g_modDir[MAX_PATH] = "";
@@ -1402,7 +1402,7 @@ static void LoadSettings() {
                 "Wind=%d\n"
                 "; Time of day (F8): Game (the game's own clock) or an hour the clock is held at: 6, 9, 12, 15, 18, 21 or 0\n"
                 "TimeOfDay=%s\n"
-                "; Clock speed while the game's clock runs (Ctrl+Num9): 1 a quarter, 2 half, [3] the game's own, 4 twice, 5 four times, 6 ten times\n"
+                "; Clock speed (Ctrl+Num9, which also lets a held hour run on): 1 a quarter, 2 half, [3] the game's own, 4 twice, 5 four times, 6 ten times\n"
                 "ClockSpeed=%d\n"
                 "; Key that cycles the time of day\n"
                 "TimeHotkey=0x%02X\n", g_presets[g_preset].key, g_types[g_stormType].key, g_dustDevils ? "On" : "Off",
@@ -1483,7 +1483,7 @@ static void CycleTimeOfDay() {
     if (g_timeChoice) {
         char title[64];
         snprintf(title, sizeof(title), "Time of day: %s", g_timeHourText[g_timeChoice - 1]);
-        ShowNotice(title, "The clock is held at this hour", 3.0f);
+        ShowNotice(title, "The clock is held at this hour (Ctrl+Numpad 9 lets it run)", 3.0f);
     } else {
         char detail[96];
         snprintf(detail, sizeof(detail), "The clock runs again: %s (Ctrl+Numpad 9)", g_clockText[g_clockLevel]);

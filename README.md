@@ -1,10 +1,10 @@
-# Mad Max – Wasteland Storms (v0.9.3-beta1)
+# Mad Max – Wasteland Storms (v0.9.4-beta1)
 
 Storms in Mad Max only roll in once every 2 to 2.5 hours of play, so most
 sessions never see one. **Wasteland Storms** lets you choose how often they
 come, which kind they are, or switch them off; it can keep one storm going
-for good, and it puts the desert's dust devils and the game's wind under
-your control too.
+for good, and it puts the desert's dust devils, the game's wind and the time
+of day under your control too.
 
 It uses the game's own storm commands, so every storm is a real one: the same
 sandstorms and thunderstorms, the same debris, the same loot in the eye of the
@@ -12,7 +12,14 @@ storm.
 
 **This is a beta.** Back up your saves before trying it.
 
-## What's new in 0.9.3-beta1
+## What's new in 0.9.4-beta1
+
+* **Time of day** (F8): hold the clock at 06:00, 09:00, 12:00, 15:00, 18:00,
+  21:00 or midnight, or leave it to the game.
+* **Clock speed** (Ctrl+Numpad 9): from a quarter of the game's speed to ten
+  times as fast. On a held hour it lets the clock run on from there.
+
+## What was new in 0.9.3-beta1
 
 * **No storms**: switches off every storm, the game's own included.
 * **Permanent**: a storm that does not end.
@@ -32,7 +39,9 @@ storm.
 | **F7** | Dust devils on / off |
 | **Ctrl+Numpad 1–7** | Dust devil tuning (see below) |
 | **Ctrl+Numpad 8** | The game's wind |
-| **Ctrl+Numpad 0** | Dust devils and wind back to the game's own |
+| **F8** | Time of day: the game's clock / an hour held |
+| **Ctrl+Numpad 9** | Clock speed |
+| **Ctrl+Numpad 0** | Dust devils, wind and clock speed back to the game's own |
 
 Every choice is shown on screen and remembered for next time. The Ctrl+Numpad
 keys need NumLock on.
@@ -89,6 +98,27 @@ factors, the mod switches on the spawners of the size you chose.
 Calm / half / **the game's own** / twice / four times. It is the wind
 everything in the game uses: vegetation, dust and sand, flames, effects and
 the dust devils. Its gusts and changes keep coming, only weaker or stronger.
+
+## Time of day (F8) and clock speed (Ctrl+Numpad 9)
+
+**F8** goes through **the game's clock**, then 06:00 (dawn), 09:00, 12:00,
+15:00, 18:00 (sunset), 21:00 and 00:00. On an hour the sky moves there at
+once and the clock stands still until you choose again; it is kept across
+saves and reloads. Handy for screenshots: at night there is no light to
+photograph a car.
+
+**Ctrl+Numpad 9** sets how fast the game's clock runs: a quarter, half,
+**the game's own** (a whole day in 2 real hours), twice, four times or ten
+times as fast. Pressed on a held hour, it lets the clock run on from that
+hour at the new speed.
+
+The mod moves the hour the same way the missions do and never changes the
+day length kept in your save, so uninstalling it gives you the game's own
+clock back. A mission that sets its own hour still does so; the held hour
+comes back when you press F8 or load the world again.
+
+The game's sun never stands overhead: even at noon it is 43° above the
+horizon, so it is behind or beside Max rather than above him.
 
 ## How storms behave
 
@@ -156,6 +186,9 @@ DustDevilDistance=3
 DustDevilCooldown=2
 DustDevilSize=2
 Wind=3                 ; the game's wind: 1 calm .. 3 the game's own .. 5 four times
+TimeOfDay=Game         ; Game, or the hour held: 6, 9, 12, 15, 18, 21 or 0
+ClockSpeed=3           ; 1 a quarter, 2 half, 3 the game's own, 4 twice, 5 four times, 6 ten times
+TimeHotkey=0x77        ; key that cycles the time of day (0x77 = F8)
 ```
 
 ## Compatibility
@@ -173,6 +206,8 @@ Wind=3                 ; the game's wind: 1 calm .. 3 the game's own .. 5 four t
 * The storm type only applies to the storms the mod raises.
 * The permanent storm at the edge of the world (the Big Nothing) is separate
   and not affected.
+* The sun's height cannot be changed: the game's sky keys it the same way in
+  every weather.
 
 ## Troubleshooting
 
